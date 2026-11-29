@@ -84,7 +84,7 @@ Root flag parsing (`app.go`) runs with `pflag.SetInterspersed(false)` so common 
 
 - For `concurrency == 1`, items are read, classified, and emitted sequentially line by line with O(1) memory and no extra goroutines.
 - For `concurrency > 1`, a feeder goroutine reads under backpressure from a bounded in-flight window (`2 * concurrency`) while worker goroutines execute `Classify` concurrently and the main goroutine emits completed items strictly in order (`0, 1, 2, ...`).
-- Without `--continue-on-error`, the first item error cancels the shared batch context and joins all feeder and worker goroutines before returning. With `--continue-on-error`, errors are emitted per item (as `{"index": ..., "error": ...}` in `--json` mode or diagnostics on stderr with physical 1-based line numbers in plain mode) and the command exits `3` after finishing the stream.
+- Without `--continue-on-error`, the first item error (or context cancellation) cancels the shared batch context and joins all worker goroutines before returning without blocking on an open input pipe. With `--continue-on-error`, errors are emitted per item (as `{"index": ..., "error": ...}` in `--json` mode or diagnostics on stderr with physical 1-based line numbers in plain mode) and the command exits `3` after finishing the stream.
 
 ## Embedded agent skills
 
@@ -94,7 +94,7 @@ Root flag parsing (`app.go`) runs with `pflag.SetInterspersed(false)` so common 
 
 1. Create `internal/cli/cmd_<name>.go` with `func (a *App) run<Name>(ctx context.Context, opts CommonOpts, args []string) (int, error)`:
    - Create a `pflag.FlagSet`, call `bindCommonFlags(fs, &opts)`, register command-specific flags, parse, and call `finalizeCommonFlags`.
-   - Build `[]classifier.Question` and support both single mode (`a.loadSingleInput`) and batch mode (`a.openBatchReader` + `readBatchItems` + `runBatch`) where applicable.
+   - Build `[]classifier.Question` and support both single mode (`a.loadSingleInput`) and batch mode (`a.resolveClient` + `a.openBatchReader` + `newBatchReader` + `runBatch`) where applicable.
    - Check `ans.Refused` before reading typed answer fields; return `ExitRefused` on refusal.
 2. Add JSON output struct(s) in `internal/cli/format.go` preserving `json.Number` fields.
 3. Register the subcommand in `App.run` (`internal/cli/app.go`) and add its help text in `internal/cli/help.go`.

@@ -19,8 +19,8 @@ type batchOutcome struct {
 // concurrency workers, and invokes emit in strict input order (0, 1, 2, ...).
 //
 // In concurrent mode, an in-flight window bounds memory even if an early item
-// stalls, and all worker and feeder goroutines are cleanly cancelled and joined
-// before runBatch returns.
+// stalls. On early exit or context cancellation, runBatch cancels batchCtx and
+// waits for all workers to finish without blocking on an open input stream.
 func runBatch(
 	ctx context.Context,
 	ec execContext,
@@ -73,14 +73,13 @@ func runBatch(
 
 	var feederWG sync.WaitGroup
 	var workerWG sync.WaitGroup
-	var closerWG sync.WaitGroup
 
-	// Ensure all goroutines finish before runBatch returns on any exit path.
+	// On any return path, cancel in-flight calls and wait for all workers so no
+	// Classify call can race after runBatch returns. Do not block on feederWG
+	// because reader.Next() may be blocked on an open stdin pipe.
 	defer func() {
 		cancel()
-		feederWG.Wait()
 		workerWG.Wait()
-		closerWG.Wait()
 	}()
 
 	for range concurrency {
@@ -136,10 +135,9 @@ func runBatch(
 		}
 	}()
 
-	// Close results only after both feeder and all workers have exited.
-	closerWG.Add(1)
+	// Close results only after both feeder and all workers have exited so the
+	// feeder can never send an input error on a closed channel.
 	go func() {
-		defer closerWG.Done()
 		feederWG.Wait()
 		workerWG.Wait()
 		close(results)
@@ -148,11 +146,25 @@ func runBatch(
 	pending := make(map[int]batchOutcome)
 	nextIdx := 0
 
-	for out := range results {
+	for {
+		var out batchOutcome
+		var ok bool
+		select {
+		case <-batchCtx.Done():
+			return hadError, hadRefusal, fmt.Errorf("cancelled: %w", ctx.Err())
+		case out, ok = <-results:
+			if !ok {
+				if ctx.Err() != nil {
+					return hadError, hadRefusal, fmt.Errorf("cancelled: %w", ctx.Err())
+				}
+				return hadError, hadRefusal, nil
+			}
+		}
+
 		pending[out.item.Index] = out
 		for {
-			cur, ok := pending[nextIdx]
-			if !ok {
+			cur, ready := pending[nextIdx]
+			if !ready {
 				break
 			}
 			delete(pending, nextIdx)
@@ -175,11 +187,6 @@ func runBatch(
 			}
 		}
 	}
-
-	if ctx.Err() != nil {
-		return hadError, hadRefusal, fmt.Errorf("cancelled: %w", ctx.Err())
-	}
-	return hadError, hadRefusal, nil
 }
 
 func anyRefused(answers []classifier.Answer) bool {

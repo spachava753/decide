@@ -1133,6 +1133,93 @@ func TestReviewRegressions(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("R8: concurrent runBatch exits promptly on open pipe fail-fast and cancellation", func(t *testing.T) {
+		t.Run("fail_fast_open_pipe", func(t *testing.T) {
+			inR, inW := io.Pipe()
+			t.Cleanup(func() { _ = inW.Close() })
+
+			var inFlight atomic.Int32
+			h := newHarness(func(ctx context.Context, req classifier.Request) (classifier.Response, error) {
+				inFlight.Add(1)
+				defer inFlight.Add(-1)
+				return classifier.Response{}, errors.New("upstream 500")
+			})
+			h.app.Stdin = inR
+
+			done := make(chan int, 1)
+			go func() {
+				done <- h.app.Run(context.Background(), []string{"yes", "--lines", "-c", "2", "Q?"})
+			}()
+
+			// Write one line and keep inW open so the feeder blocks in reader.Next().
+			if _, err := io.WriteString(inW, "first\n"); err != nil {
+				t.Fatal(err)
+			}
+
+			select {
+			case code := <-done:
+				if code != ExitError {
+					t.Fatalf("got exit %d, want %d (stderr: %s)", code, ExitError, h.stderr.String())
+				}
+				if n := inFlight.Load(); n != 0 {
+					t.Fatalf("expected 0 active workers after return, got %d", n)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("deadlocked waiting for fail-fast return while pipe remained open")
+			}
+		})
+
+		t.Run("context_cancel_open_pipe", func(t *testing.T) {
+			inR, inW := io.Pipe()
+			t.Cleanup(func() { _ = inW.Close() })
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var inFlight atomic.Int32
+			started := make(chan struct{}, 1)
+			h := newHarness(func(callCtx context.Context, req classifier.Request) (classifier.Response, error) {
+				inFlight.Add(1)
+				defer inFlight.Add(-1)
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-callCtx.Done()
+				return classifier.Response{}, callCtx.Err()
+			})
+			h.app.Stdin = inR
+
+			done := make(chan int, 1)
+			go func() {
+				done <- h.app.Run(ctx, []string{"yes", "--lines", "-c", "2", "Q?"})
+			}()
+
+			// Write one line and keep inW open; cancel ctx while worker is running and feeder is blocked.
+			if _, err := io.WriteString(inW, "first\n"); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("worker did not start")
+			}
+			cancel()
+
+			select {
+			case code := <-done:
+				if code != ExitError {
+					t.Fatalf("got exit %d, want %d (stderr: %s)", code, ExitError, h.stderr.String())
+				}
+				if n := inFlight.Load(); n != 0 {
+					t.Fatalf("expected 0 active workers after cancel, got %d", n)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("deadlocked waiting for context cancellation while pipe remained open")
+			}
+		})
+	})
 }
 
 type errReaderFunc func([]byte) (int, error)
