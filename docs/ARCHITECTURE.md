@@ -80,11 +80,11 @@ Root flag parsing (`app.go`) runs with `pflag.SetInterspersed(false)` so common 
 
 ## Ordered batch execution
 
-`runBatch` (`internal/cli/batch.go`) handles `--lines` and `--ndjson`:
+`runBatch` (`internal/cli/batch.go`) streams items lazily from `batchReader` (`--lines` / `--ndjson`) after provider resolution succeeds:
 
-- For `concurrency == 1`, items run sequentially with no extra goroutines.
-- For `concurrency > 1`, a bounded worker pool executes `Classify` concurrently while the main goroutine buffers out-of-order completions in a map keyed by `batchItem.Index` and invokes `emit` strictly in order (`0, 1, 2, ...`).
-- Without `--continue-on-error`, the first item error cancels the shared batch context and returns immediately. With `--continue-on-error`, errors are emitted per item (as `{"index": ..., "error": ...}` in `--json` mode or diagnostics on stderr in plain mode) and the command exits `3` after finishing the stream.
+- For `concurrency == 1`, items are read, classified, and emitted sequentially line by line with O(1) memory and no extra goroutines.
+- For `concurrency > 1`, a feeder goroutine reads under backpressure from a bounded in-flight window (`2 * concurrency`) while worker goroutines execute `Classify` concurrently and the main goroutine emits completed items strictly in order (`0, 1, 2, ...`).
+- Without `--continue-on-error`, the first item error cancels the shared batch context and joins all feeder and worker goroutines before returning. With `--continue-on-error`, errors are emitted per item (as `{"index": ..., "error": ...}` in `--json` mode or diagnostics on stderr with physical 1-based line numbers in plain mode) and the command exits `3` after finishing the stream.
 
 ## Embedded agent skills
 

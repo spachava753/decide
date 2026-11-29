@@ -2,6 +2,7 @@ package skills
 
 import (
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path"
@@ -108,7 +109,7 @@ func GetRef(skillName, ref string) (string, error) {
 func listRefs(skillName string) ([]string, error) {
 	entries, err := fs.ReadDir(contentFS, path.Join("data", skillName, "references"))
 	if err != nil {
-		if err == fs.ErrNotExist || strings.Contains(err.Error(), "file does not exist") {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, err

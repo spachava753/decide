@@ -13,26 +13,52 @@ import (
 	"github.com/spf13/pflag"
 )
 
+type askSpecKind int
+
+const (
+	askSpecFile askSpecKind = iota
+	askSpecJSON
+	askSpecYes
+	askSpecChoose
+	askSpecScore
+)
+
+type askSpec struct {
+	kind askSpecKind
+	raw  string
+}
+
+// orderedAskFlag records question specs in exact command-line order across
+// --questions, --questions-json, --yes, --choose, and --score.
+type orderedAskFlag struct {
+	kind     askSpecKind
+	typeName string
+	dest     *[]askSpec
+}
+
+func (f *orderedAskFlag) String() string { return "" }
+func (f *orderedAskFlag) Type() string   { return f.typeName }
+func (f *orderedAskFlag) Set(val string) error {
+	*f.dest = append(*f.dest, askSpec{kind: f.kind, raw: val})
+	return nil
+}
+
 func (a *App) runAsk(ctx context.Context, opts CommonOpts, args []string) (int, error) {
 	var (
-		questionsFile string
-		questionsJSON string
-		yesSpecs      []string
-		chooseSpecs   []string
-		scoreSpecs    []string
-		thresholdStr  string
-		showProb      bool
-		showHelp      bool
+		specs        []askSpec
+		thresholdStr string
+		showProb     bool
+		showHelp     bool
 	)
 
 	fs := pflag.NewFlagSet("ask", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	extraHeaders, extraMedia := bindCommonFlags(fs, &opts)
-	fs.StringVarP(&questionsFile, "questions", "Q", "", "JSON file of questions ([...] or {\"questions\":[...]})")
-	fs.StringVar(&questionsJSON, "questions-json", "", "Inline JSON spec of questions")
-	fs.StringArrayVar(&yesSpecs, "yes", nil, "Predicate question 'name:instructions' (repeatable)")
-	fs.StringArrayVar(&chooseSpecs, "choose", nil, "Choice question 'name:opt1,opt2,...:instructions' (repeatable)")
-	fs.StringArrayVar(&scoreSpecs, "score", nil, "Score question 'name:lvl1,lvl2,...:instructions' (repeatable)")
+	fs.VarP(&orderedAskFlag{kind: askSpecFile, typeName: "file", dest: &specs}, "questions", "Q", "JSON file of questions ([...] or {\"questions\":[...]})")
+	fs.Var(&orderedAskFlag{kind: askSpecJSON, typeName: "json", dest: &specs}, "questions-json", "Inline JSON spec of questions")
+	fs.Var(&orderedAskFlag{kind: askSpecYes, typeName: "name:instructions", dest: &specs}, "yes", "Predicate question 'name:instructions' (repeatable)")
+	fs.Var(&orderedAskFlag{kind: askSpecChoose, typeName: "name:opts:instructions", dest: &specs}, "choose", "Choice question 'name:opt1,opt2,...:instructions' (repeatable)")
+	fs.Var(&orderedAskFlag{kind: askSpecScore, typeName: "name:levels:instructions", dest: &specs}, "score", "Score question 'name:lvl1,lvl2,...:instructions' (repeatable)")
 	fs.StringVarP(&thresholdStr, "threshold", "t", "0.5", "Probability threshold in [0, 1] for predicate answers")
 	fs.BoolVar(&showProb, "prob", false, "In plain output, print raw probability for predicate answers")
 	fs.BoolVarP(&showHelp, "help", "h", false, "Show help")
@@ -56,44 +82,43 @@ func (a *App) runAsk(ctx context.Context, opts CommonOpts, args []string) (int, 
 	}
 
 	var questions []classifier.Question
-	if questionsFile != "" {
-		raw, err := a.ReadFile(questionsFile)
-		if err != nil {
-			return ExitUsage, usageErrorf("read --questions %q: %v", questionsFile, err)
+	for _, spec := range specs {
+		switch spec.kind {
+		case askSpecFile:
+			raw, err := a.ReadFile(spec.raw)
+			if err != nil {
+				return ExitUsage, usageErrorf("read --questions %q: %v", spec.raw, err)
+			}
+			qs, err := decodeQuestionsSpec(raw)
+			if err != nil {
+				return ExitUsage, usageErrorf("parse --questions %q: %v", spec.raw, err)
+			}
+			questions = append(questions, qs...)
+		case askSpecJSON:
+			qs, err := decodeQuestionsSpec([]byte(spec.raw))
+			if err != nil {
+				return ExitUsage, usageErrorf("parse --questions-json: %v", err)
+			}
+			questions = append(questions, qs...)
+		case askSpecYes:
+			q, err := parseInlineYes(spec.raw)
+			if err != nil {
+				return ExitUsage, err
+			}
+			questions = append(questions, q)
+		case askSpecChoose:
+			q, err := parseInlineChoose(spec.raw)
+			if err != nil {
+				return ExitUsage, err
+			}
+			questions = append(questions, q)
+		case askSpecScore:
+			q, err := parseInlineScore(spec.raw)
+			if err != nil {
+				return ExitUsage, err
+			}
+			questions = append(questions, q)
 		}
-		qs, err := decodeQuestionsSpec(raw)
-		if err != nil {
-			return ExitUsage, usageErrorf("parse --questions %q: %v", questionsFile, err)
-		}
-		questions = append(questions, qs...)
-	}
-	if questionsJSON != "" {
-		qs, err := decodeQuestionsSpec([]byte(questionsJSON))
-		if err != nil {
-			return ExitUsage, usageErrorf("parse --questions-json: %v", err)
-		}
-		questions = append(questions, qs...)
-	}
-	for _, spec := range yesSpecs {
-		q, err := parseInlineYes(spec)
-		if err != nil {
-			return ExitUsage, err
-		}
-		questions = append(questions, q)
-	}
-	for _, spec := range chooseSpecs {
-		q, err := parseInlineChoose(spec)
-		if err != nil {
-			return ExitUsage, err
-		}
-		questions = append(questions, q)
-	}
-	for _, spec := range scoreSpecs {
-		q, err := parseInlineScore(spec)
-		if err != nil {
-			return ExitUsage, err
-		}
-		questions = append(questions, q)
 	}
 
 	if len(questions) == 0 {
@@ -164,27 +189,24 @@ func (a *App) runAskBatch(
 	threshold *big.Rat,
 	showProb bool,
 ) (int, error) {
+	ec, err := a.resolveClient(opts, questions)
+	if err != nil {
+		return ExitUsage, err
+	}
+	sharedMedia, err := a.loadMediaFiles(opts.Media)
+	if err != nil {
+		return ExitUsage, err
+	}
 	rc, err := a.openBatchReader(opts)
 	if err != nil {
 		return ExitUsage, err
 	}
 	defer rc.Close()
 
-	sharedMedia, err := a.loadMediaFiles(opts.Media)
-	if err != nil {
-		return ExitUsage, err
-	}
-	items, err := readBatchItems(rc, opts, sharedMedia)
-	if err != nil {
-		return ExitUsage, err
-	}
-	ec, err := a.resolveClient(opts, questions)
-	if err != nil {
-		return ExitUsage, err
-	}
-
-	hadErr, hadRefusal, err := runBatch(ctx, ec, items, questions, opts.Concurrency, opts.ContinueOnError, func(o batchOutcome) error {
+	reader := newBatchReader(rc, opts, sharedMedia)
+	hadErr, hadRefusal, err := runBatch(ctx, ec, reader, questions, opts.Concurrency, opts.ContinueOnError, func(o batchOutcome) error {
 		idx := o.item.Index
+		lineNum := o.item.LineNum
 		if o.err != nil {
 			if opts.JSON {
 				out := AskOutputJSON{Index: &idx, Error: formatError(o.err)}
@@ -193,15 +215,15 @@ func (a *App) runAskBatch(
 				}
 				return writeJSONLine(a.Stdout, out)
 			}
-			fmt.Fprintf(a.Stderr, "decide: line %d: %s\n", idx+1, formatError(o.err))
+			fmt.Fprintf(a.Stderr, "decide: line %d: %s\n", lineNum, formatError(o.err))
 			return nil
 		}
 		if len(o.resp.Answers) != len(questions) {
-			return runtimeErrorf("line %d: provider returned %d answers, expected %d", idx+1, len(o.resp.Answers), len(questions))
+			return runtimeErrorf("line %d: provider returned %d answers, expected %d", lineNum, len(o.resp.Answers), len(questions))
 		}
 		ordered, plains, _, buildErr := collectAskAnswers(questions, o.resp.Answers, threshold, showProb)
 		if buildErr != nil {
-			return runtimeErrorf("line %d: %v", idx+1, buildErr)
+			return runtimeErrorf("line %d: %v", lineNum, buildErr)
 		}
 		if opts.JSON {
 			out := AskOutputJSON{

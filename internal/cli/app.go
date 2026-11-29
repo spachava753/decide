@@ -145,7 +145,7 @@ func (a *App) fillDefaults() {
 }
 
 func (a *App) run(ctx context.Context, args []string) (int, error) {
-	var opts CommonOpts
+	opts := CommonOpts{Concurrency: 1}
 	var showHelp, showVersion bool
 
 	rootFS := pflag.NewFlagSet("decide", pflag.ContinueOnError)

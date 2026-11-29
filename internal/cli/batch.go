@@ -9,43 +9,46 @@ import (
 )
 
 type batchOutcome struct {
-	item batchItem
-	resp classifier.Response
-	err  error
+	item       batchItem
+	resp       classifier.Response
+	err        error
+	isInputErr bool
 }
 
-// runBatch executes Classify over items using up to concurrency workers,
-// invoking emit in strict input order (0, 1, 2, ...).
+// runBatch lazily streams items from reader, executes Classify with up to
+// concurrency workers, and invokes emit in strict input order (0, 1, 2, ...).
 //
-// In fail-fast mode (continueOnError == false), the first error cancels
-// remaining work and returns immediately.
+// In concurrent mode, an in-flight window bounds memory even if an early item
+// stalls, and all worker and feeder goroutines are cleanly cancelled and joined
+// before runBatch returns.
 func runBatch(
 	ctx context.Context,
 	ec execContext,
-	items []batchItem,
+	reader *batchReader,
 	questions []classifier.Question,
 	concurrency int,
 	continueOnError bool,
 	emit func(batchOutcome) error,
 ) (hadError bool, hadRefusal bool, err error) {
-	if len(items) == 0 {
-		return false, false, nil
-	}
 	if concurrency < 1 {
 		concurrency = 1
-	}
-	if concurrency > len(items) {
-		concurrency = len(items)
 	}
 
 	batchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Fast path for sequential execution: avoids goroutine overhead and streams immediately.
+	// Sequential streaming path: zero extra goroutines, O(1) memory.
 	if concurrency == 1 {
-		for _, item := range items {
+		for {
 			if err := batchCtx.Err(); err != nil {
 				return hadError, hadRefusal, err
+			}
+			item, ok, readErr := reader.Next()
+			if readErr != nil {
+				return hadError, hadRefusal, readErr
+			}
+			if !ok {
+				return hadError, hadRefusal, nil
 			}
 			resp, callErr := ec.classify(batchCtx, item.Input, questions)
 			if callErr != nil {
@@ -60,36 +63,71 @@ func runBatch(
 				return hadError, hadRefusal, emitErr
 			}
 		}
-		return hadError, hadRefusal, nil
 	}
 
-	// Ordered concurrent worker pool.
+	// Bounded concurrent worker pool with strict ordered emission.
+	windowCap := concurrency * 2
+	window := make(chan struct{}, windowCap)
 	jobs := make(chan batchItem)
 	results := make(chan batchOutcome, concurrency)
 
-	var wg sync.WaitGroup
+	var feederWG sync.WaitGroup
+	var workerWG sync.WaitGroup
+	var closerWG sync.WaitGroup
+
+	// Ensure all goroutines finish before runBatch returns on any exit path.
+	defer func() {
+		cancel()
+		feederWG.Wait()
+		workerWG.Wait()
+		closerWG.Wait()
+	}()
+
 	for range concurrency {
-		wg.Add(1)
+		workerWG.Add(1)
 		go func() {
-			defer wg.Done()
-			for item := range jobs {
-				if batchCtx.Err() != nil {
-					return
-				}
-				resp, callErr := ec.classify(batchCtx, item.Input, questions)
+			defer workerWG.Done()
+			for {
 				select {
-				case results <- batchOutcome{item: item, resp: resp, err: callErr}:
 				case <-batchCtx.Done():
 					return
+				case item, ok := <-jobs:
+					if !ok {
+						return
+					}
+					resp, callErr := ec.classify(batchCtx, item.Input, questions)
+					select {
+					case results <- batchOutcome{item: item, resp: resp, err: callErr}:
+					case <-batchCtx.Done():
+						return
+					}
 				}
 			}
 		}()
 	}
 
-	// Feed jobs in background.
+	// Feeder reads lazily under backpressure from the in-flight window.
+	feederWG.Add(1)
 	go func() {
+		defer feederWG.Done()
 		defer close(jobs)
-		for _, item := range items {
+		for {
+			select {
+			case window <- struct{}{}:
+			case <-batchCtx.Done():
+				return
+			}
+			item, ok, readErr := reader.Next()
+			if readErr != nil {
+				select {
+				case results <- batchOutcome{item: item, err: readErr, isInputErr: true}:
+				case <-batchCtx.Done():
+				}
+				return
+			}
+			if !ok {
+				return
+			}
 			select {
 			case jobs <- item:
 			case <-batchCtx.Done():
@@ -98,9 +136,12 @@ func runBatch(
 		}
 	}()
 
-	// Close results once all workers finish.
+	// Close results only after both feeder and all workers have exited.
+	closerWG.Add(1)
 	go func() {
-		wg.Wait()
+		defer closerWG.Done()
+		feederWG.Wait()
+		workerWG.Wait()
 		close(results)
 	}()
 
@@ -116,25 +157,26 @@ func runBatch(
 			}
 			delete(pending, nextIdx)
 			nextIdx++
+			<-window
 
+			if cur.isInputErr {
+				return hadError, hadRefusal, cur.err
+			}
 			if cur.err != nil {
 				hadError = true
 				if !continueOnError {
-					cancel()
-					// Drain remaining results cleanly in background by letting goroutines exit.
 					return true, hadRefusal, cur.err
 				}
 			} else if anyRefused(cur.resp.Answers) {
 				hadRefusal = true
 			}
 			if emitErr := emit(cur); emitErr != nil {
-				cancel()
 				return hadError, hadRefusal, emitErr
 			}
 		}
 	}
 
-	if nextIdx < len(items) && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return hadError, hadRefusal, fmt.Errorf("cancelled: %w", ctx.Err())
 	}
 	return hadError, hadRefusal, nil

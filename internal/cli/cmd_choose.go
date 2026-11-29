@@ -105,27 +105,24 @@ func (a *App) runChoose(ctx context.Context, opts CommonOpts, args []string) (in
 }
 
 func (a *App) runChooseBatch(ctx context.Context, opts CommonOpts, questions []classifier.Question) (int, error) {
+	ec, err := a.resolveClient(opts, questions)
+	if err != nil {
+		return ExitUsage, err
+	}
+	sharedMedia, err := a.loadMediaFiles(opts.Media)
+	if err != nil {
+		return ExitUsage, err
+	}
 	rc, err := a.openBatchReader(opts)
 	if err != nil {
 		return ExitUsage, err
 	}
 	defer rc.Close()
 
-	sharedMedia, err := a.loadMediaFiles(opts.Media)
-	if err != nil {
-		return ExitUsage, err
-	}
-	items, err := readBatchItems(rc, opts, sharedMedia)
-	if err != nil {
-		return ExitUsage, err
-	}
-	ec, err := a.resolveClient(opts, questions)
-	if err != nil {
-		return ExitUsage, err
-	}
-
-	hadErr, hadRefusal, err := runBatch(ctx, ec, items, questions, opts.Concurrency, opts.ContinueOnError, func(o batchOutcome) error {
+	reader := newBatchReader(rc, opts, sharedMedia)
+	hadErr, hadRefusal, err := runBatch(ctx, ec, reader, questions, opts.Concurrency, opts.ContinueOnError, func(o batchOutcome) error {
 		idx := o.item.Index
+		lineNum := o.item.LineNum
 		if o.err != nil {
 			if opts.JSON {
 				out := ChooseOutputJSON{Index: &idx, Error: formatError(o.err)}
@@ -134,11 +131,11 @@ func (a *App) runChooseBatch(ctx context.Context, opts CommonOpts, questions []c
 				}
 				return writeJSONLine(a.Stdout, out)
 			}
-			fmt.Fprintf(a.Stderr, "decide: line %d: %s\n", idx+1, formatError(o.err))
+			fmt.Fprintf(a.Stderr, "decide: line %d: %s\n", lineNum, formatError(o.err))
 			return nil
 		}
 		if len(o.resp.Answers) != 1 {
-			return runtimeErrorf("line %d: provider returned %d answers, expected 1", idx+1, len(o.resp.Answers))
+			return runtimeErrorf("line %d: provider returned %d answers, expected 1", lineNum, len(o.resp.Answers))
 		}
 		ans := o.resp.Answers[0]
 		if ans.Refused {
@@ -159,7 +156,7 @@ func (a *App) runChooseBatch(ctx context.Context, opts CommonOpts, questions []c
 			return nil
 		}
 		if ans.Choice == nil {
-			return runtimeErrorf("line %d: provider returned non-choice answer", idx+1)
+			return runtimeErrorf("line %d: provider returned non-choice answer", lineNum)
 		}
 		if opts.JSON {
 			val := ans.Choice.Value

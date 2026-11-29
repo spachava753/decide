@@ -1,14 +1,17 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -847,3 +850,291 @@ func TestSkillsCommand(t *testing.T) {
 		t.Fatalf("expected ExitUsage for --full + --ref, got %d", code)
 	}
 }
+
+func TestReviewRegressions(t *testing.T) {
+	t.Run("R1: errors and refusals omit value; ask preserves empty string and empty list", func(t *testing.T) {
+		h := newHarness(func(_ context.Context, req classifier.Request) (classifier.Response, error) {
+			if req.Input.Data == "err" {
+				return classifier.Response{}, errors.New("boom")
+			}
+			if req.Input.Data == "refuse" {
+				return classifier.Response{
+					Model:   "@cf/cloudflare/clairic",
+					Answers: []classifier.Answer{{Name: req.Questions[0].Name, Refused: true}},
+				}, nil
+			}
+			return classifier.Response{
+				Model: "@cf/cloudflare/clairic",
+				Answers: []classifier.Answer{
+					{Name: "empty_text", Extraction: &classifier.ExtractionAnswer{Value: ""}},
+					{Name: "empty_list", Extraction: &classifier.ExtractionAnswer{Value: []any{}}},
+					{Name: "absent", Extraction: &classifier.ExtractionAnswer{Value: nil}},
+					{Name: "html", Extraction: &classifier.ExtractionAnswer{Value: "a < b & c > d"}},
+				},
+			}, nil
+		})
+
+		// Extract error & refusal must NOT emit "value":null.
+		code := h.run("err\nrefuse\n", "extract", "--lines", "--json", "--continue-on-error", "Find X")
+		if code != ExitError {
+			t.Fatalf("got code %d, want %d", code, ExitError)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(h.stdout.String()), "\n") {
+			if strings.Contains(line, `"value"`) {
+				t.Fatalf("error/refusal JSON must omit value, got: %s", line)
+			}
+		}
+
+		// Estimate and forecast refusals must NOT emit "value":null.
+		if code := h.run("refuse", "estimate", "--min", "0", "--max", "10", "--json", "Q"); code != ExitRefused || strings.Contains(h.stdout.String(), `"value"`) {
+			t.Fatalf("estimate refusal leaked value: code=%d out=%s", code, h.stdout.String())
+		}
+		if code := h.run("refuse", "forecast", "--min", "0", "--max", "10", "--horizon", "2", "--interval", "day", "--json", "Q"); code != ExitRefused || strings.Contains(h.stdout.String(), `"value"`) {
+			t.Fatalf("forecast refusal leaked value: code=%d out=%s", code, h.stdout.String())
+		}
+
+		// ask --json preserves "", [], null, and unescaped HTML characters.
+		spec := `[
+			{"name":"empty_text","extraction":{"type":"text"}},
+			{"name":"empty_list","extraction":{"type":"list","items":"text"}},
+			{"name":"absent","extraction":{"type":"text"}},
+			{"name":"html","extraction":{"type":"text"}}
+		]`
+		code = h.run("doc", "ask", "--questions-json", spec, "--json")
+		if code != ExitOK {
+			t.Fatalf("ask failed: code=%d stderr=%s", code, h.stderr.String())
+		}
+		out := h.stdout.String()
+		for _, want := range []string{`"empty_text":{"type":"extraction","value":""}`, `"empty_list":{"type":"extraction","value":[]}`, `"absent":{"type":"extraction","value":null}`, `"value":"a < b & c > d"`} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected %s in %s", want, out)
+			}
+		}
+	})
+
+	t.Run("R2: ask preserves exact CLI order across interleaved flags", func(t *testing.T) {
+		h := newHarness(func(_ context.Context, req classifier.Request) (classifier.Response, error) {
+			var answers []classifier.Answer
+			for _, q := range req.Questions {
+				switch q.Name {
+				case "team":
+					answers = append(answers, classifier.Answer{
+						Name: "team",
+						Choice: &classifier.ChoiceAnswer{
+							Value: classifier.StringValue("billing"),
+							Probabilities: []classifier.ChoiceProbability{
+								{Value: classifier.StringValue("billing"), Probability: "0.9"},
+								{Value: classifier.StringValue("support"), Probability: "0.1"},
+							},
+						},
+					})
+				case "refund":
+					answers = append(answers, classifier.Answer{
+						Name:      "refund",
+						Predicate: &classifier.PredicateAnswer{Probability: "0.95"},
+					})
+				case "urgency":
+					answers = append(answers, classifier.Answer{
+						Name:  "urgency",
+						Score: &classifier.ScoreAnswer{Score: "1.5", Probabilities: []json.Number{"0.5", "0.5"}},
+					})
+				}
+			}
+			return classifier.Response{Model: "gpt-6-luna", Answers: answers}, nil
+		})
+
+		code := h.run("row1\n", "ask", "--lines",
+			"--choose", "team:billing,support:Team?",
+			"--score", "urgency:low,high:Urgency?",
+			"--yes", "refund:Refund?",
+		)
+		if code != ExitOK {
+			t.Fatalf("code=%d stderr=%s", code, h.stderr.String())
+		}
+		if got := h.stdout.String(); got != "billing\t1.5\tyes\n" {
+			t.Fatalf("columns reordered: got %q, want %q", got, "billing\t1.5\tyes\n")
+		}
+		gotNames := []string{
+			h.requests[0].Questions[0].Name,
+			h.requests[0].Questions[1].Name,
+			h.requests[0].Questions[2].Name,
+		}
+		if strings.Join(gotNames, ",") != "team,urgency,refund" {
+			t.Fatalf("request questions reordered: %v", gotNames)
+		}
+	})
+
+	t.Run("R3: concurrent fail-fast cancels and joins all workers before returning", func(t *testing.T) {
+		var inFlight atomic.Int32
+		h := newHarness(func(ctx context.Context, req classifier.Request) (classifier.Response, error) {
+			inFlight.Add(1)
+			defer inFlight.Add(-1)
+			if req.Input.Data == "bad" {
+				return classifier.Response{}, errors.New("fail-fast")
+			}
+			<-ctx.Done()
+			return classifier.Response{}, ctx.Err()
+		})
+
+		code := h.run("bad\nslow1\nslow2\nslow3\n", "yes", "--lines", "-c", "4", "Q?")
+		if code != ExitError {
+			t.Fatalf("got exit %d, want %d", code, ExitError)
+		}
+		if n := inFlight.Load(); n != 0 {
+			t.Fatalf("leaked %d active workers after runBatch returned", n)
+		}
+	})
+
+	t.Run("R4: streams before EOF, resolves client first, and tracks physical line numbers", func(t *testing.T) {
+		// 1. Live streaming before EOF with io.Pipe (sequential and concurrent).
+		for _, conc := range []string{"1", "2"} {
+			t.Run("streaming_c="+conc, func(t *testing.T) {
+				inR, inW := io.Pipe()
+				outR, outW := io.Pipe()
+				h := newHarness(func(_ context.Context, req classifier.Request) (classifier.Response, error) {
+					return classifier.Response{
+						Model: "gpt-6-luna",
+						Answers: []classifier.Answer{{
+							Name:      req.Questions[0].Name,
+							Predicate: &classifier.PredicateAnswer{Probability: "0.9"},
+						}},
+					}, nil
+				})
+				h.app.Stdin = inR
+				h.app.Stdout = outW
+
+				done := make(chan int, 1)
+				go func() {
+					code := h.app.Run(context.Background(), []string{"yes", "--lines", "-c", conc, "Q?"})
+					outW.Close()
+					done <- code
+				}()
+
+				// Write only line 1 (do NOT close inW yet) and verify output arrives before EOF.
+				if _, err := io.WriteString(inW, "first line\n"); err != nil {
+					t.Fatal(err)
+				}
+				scanner := bufio.NewScanner(outR)
+				lineCh := make(chan string, 1)
+				go func() {
+					if scanner.Scan() {
+						lineCh <- scanner.Text()
+					}
+				}()
+				select {
+				case got := <-lineCh:
+					if got != "yes" {
+						t.Fatalf("got %q, want yes", got)
+					}
+				case <-time.After(2 * time.Second):
+					inW.Close()
+					t.Fatalf("timed out waiting for streamed output before EOF (c=%s)", conc)
+				}
+
+				if _, err := io.WriteString(inW, "second line\n"); err != nil {
+					t.Fatal(err)
+				}
+				inW.Close()
+				if !scanner.Scan() || scanner.Text() != "yes" {
+					t.Fatalf("expected second line output")
+				}
+				if code := <-done; code != ExitOK {
+					t.Fatalf("got exit %d, stderr=%s", code, h.stderr.String())
+				}
+			})
+		}
+
+		// 2. Client resolution fails BEFORE touching stdin.
+		h2 := newHarness(nil)
+		h2.app.Resolve = func(cfg provider.Config) (provider.Resolved, error) {
+			return provider.Resolved{}, fmt.Errorf("bad provider %q", cfg.Provider)
+		}
+		readCalled := false
+		h2.app.Stdin = errReaderFunc(func([]byte) (int, error) {
+			readCalled = true
+			return 0, io.EOF
+		})
+		if code := h2.app.Run(context.Background(), []string{"-p", "bogus", "yes", "--lines", "Q?"}); code != ExitUsage {
+			t.Fatalf("got exit %d, want %d", code, ExitUsage)
+		}
+		if readCalled {
+			t.Fatalf("stdin should not be read when provider resolution fails")
+		}
+
+		// 3. Physical line numbers after blank lines in --ndjson.
+		h3 := newHarness(func(_ context.Context, req classifier.Request) (classifier.Response, error) {
+			return classifier.Response{
+				Model: "gpt-6-luna",
+				Answers: []classifier.Answer{{
+					Name:      req.Questions[0].Name,
+					Predicate: &classifier.PredicateAnswer{Probability: "0.9"},
+				}},
+			}, nil
+		})
+		code := h3.run("{\"a\":\"ok\"}\n\n{bad\n", "yes", "--ndjson", "Q?")
+		if code != ExitUsage {
+			t.Fatalf("got exit %d, want %d", code, ExitUsage)
+		}
+		if !strings.Contains(h3.stderr.String(), "line 3:") {
+			t.Fatalf("expected physical line 3 in error, got: %s", h3.stderr.String())
+		}
+	})
+
+	t.Run("R5: -c 0 before subcommand exits 2", func(t *testing.T) {
+		h := newHarness(nil)
+		if code := h.run("a\n", "-c", "0", "yes", "--lines", "Q?"); code != ExitUsage {
+			t.Fatalf("got exit %d, want %d (stderr: %s)", code, ExitUsage, h.stderr.String())
+		}
+	})
+
+	t.Run("R6: yes -q writes refusal diagnostic to stderr", func(t *testing.T) {
+		h := newHarness(func(_ context.Context, req classifier.Request) (classifier.Response, error) {
+			return classifier.Response{
+				Model:   "gpt-6-luna",
+				Answers: []classifier.Answer{{Name: req.Questions[0].Name, Refused: true}},
+			}, nil
+		})
+		code := h.run("text", "yes", "-q", "Q?")
+		if code != ExitRefused {
+			t.Fatalf("got exit %d, want %d", code, ExitRefused)
+		}
+		if h.stdout.Len() != 0 {
+			t.Fatalf("expected empty stdout, got %q", h.stdout.String())
+		}
+		if !strings.Contains(h.stderr.String(), "refused") {
+			t.Fatalf("expected refusal message on stderr even with -q, got %q", h.stderr.String())
+		}
+	})
+
+	t.Run("R7: invalid static extract/estimate/forecast flags fail fast with exit 2 under --continue-on-error", func(t *testing.T) {
+		cases := [][]string{
+			{"extract", "--type", "bogus", "--lines", "--continue-on-error", "Q"},
+			{"extract", "--type", "text", "--items", "text", "--lines", "--continue-on-error", "Q"},
+			{"extract", "--type", "text", "--integer", "--lines", "--continue-on-error", "Q"},
+			{"extract", "--type", "text", "--decimals", "2", "--lines", "--continue-on-error", "Q"},
+			{"extract", "--type", "duration", "--unit", "centuries", "--lines", "--continue-on-error", "Q"},
+			{"extract", "--name", "   ", "--lines", "--continue-on-error", "Q"},
+			{"estimate", "--min", "100", "--max", "10", "--lines", "--continue-on-error", "Q"},
+			{"estimate", "--min", "0", "--max", "10", "--scale", "log", "--lines", "--continue-on-error", "Q"},
+			{"estimate", "--min", "0", "--max", "10", "--step", "month", "--lines", "--continue-on-error", "Q"},
+			{"estimate", "--min", "0", "--max", "2026-12-31", "--lines", "--continue-on-error", "Q"},
+			{"forecast", "--min", "0", "--max", "100", "--horizon", "4", "--interval", "decade", "--lines", "--continue-on-error", "Q"},
+			{"yes", "-t", "1e-10000000", "Q"},
+			{"yes", "--lines", "--filter", "--prob", "Q"},
+			{"yes", "--lines", "-q", "Q"},
+		}
+		for _, args := range cases {
+			h := newHarness(func(_ context.Context, _ classifier.Request) (classifier.Response, error) {
+				t.Fatalf("Classify should not be called for invalid flags %v", args)
+				return classifier.Response{}, nil
+			})
+			if code := h.run("a\nb\n", args...); code != ExitUsage {
+				t.Fatalf("args %v: got exit %d, want %d (stderr: %s)", args, code, ExitUsage, h.stderr.String())
+			}
+		}
+	})
+}
+
+type errReaderFunc func([]byte) (int, error)
+
+func (f errReaderFunc) Read(p []byte) (int, error) { return f(p) }

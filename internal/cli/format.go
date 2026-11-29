@@ -99,10 +99,12 @@ type ScoreOutputJSON struct {
 	Error      string               `json:"error,omitempty"`
 }
 
+func ptrAny(v any) *any { return &v }
+
 type ExtractOutputJSON struct {
 	Index           *int         `json:"index,omitempty"`
 	Input           any          `json:"input,omitempty"`
-	Value           any          `json:"value"`
+	Value           *any         `json:"value,omitempty"`
 	Guess           any          `json:"guess,omitempty"`
 	NullProbability *json.Number `json:"null_probability,omitempty"`
 	Span            []int        `json:"span,omitempty"`
@@ -117,7 +119,7 @@ type ExtractOutputJSON struct {
 type EstimateOutputJSON struct {
 	Index            *int         `json:"index,omitempty"`
 	Input            any          `json:"input,omitempty"`
-	Value            any          `json:"value"`
+	Value            *any         `json:"value,omitempty"`
 	Mean             any          `json:"mean,omitempty"`
 	Median           any          `json:"median,omitempty"`
 	P10              any          `json:"p10,omitempty"`
@@ -136,7 +138,7 @@ type EstimateOutputJSON struct {
 type ForecastOutputJSON struct {
 	Index           *int                        `json:"index,omitempty"`
 	Input           any                         `json:"input,omitempty"`
-	Value           any                         `json:"value"`
+	Value           *any                        `json:"value,omitempty"`
 	NullProbability *json.Number                `json:"null_probability,omitempty"`
 	Steps           []classifier.EstimateAnswer `json:"steps,omitempty"`
 	Confidence      *json.Number                `json:"confidence,omitempty"`
@@ -167,8 +169,7 @@ type AskAnswerJSON struct {
 	Score            *json.Number                   `json:"score,omitempty"`
 	Levels           []ScoreLevelProbJSON           `json:"levels,omitempty"`
 	Box              *classifier.BoxAnswer          `json:"box,omitempty"`
-	Value            any                            `json:"value,omitempty"`
-	HasValue         bool                           `json:"-"`
+	Value            *any                           `json:"value,omitempty"`
 	Guess            any                            `json:"guess,omitempty"`
 	Mean             any                            `json:"mean,omitempty"`
 	Median           any                            `json:"median,omitempty"`
@@ -185,31 +186,22 @@ type AskAnswerJSON struct {
 	Refused          bool                           `json:"refused,omitempty"`
 }
 
-// MarshalJSON ensures explicit null "value" is preserved for extraction/estimate/forecast answers.
-func (a AskAnswerJSON) MarshalJSON() ([]byte, error) {
-	type alias AskAnswerJSON
-	if !a.HasValue || a.Value != nil {
-		return json.Marshal(alias(a))
-	}
-	// HasValue && Value == nil: emit explicit "value": null.
-	raw, err := json.Marshal(alias(a))
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, err
-	}
-	m["value"] = json.RawMessage("null")
-	return json.Marshal(m)
-}
-
 // OrderedAnswers marshals a slice of named answers as a JSON object preserving question order.
 type OrderedAnswers []NamedAskAnswer
 
 type NamedAskAnswer struct {
 	Name   string
 	Answer AskAnswerJSON
+}
+
+func marshalNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 func (o OrderedAnswers) MarshalJSON() ([]byte, error) {
@@ -219,11 +211,11 @@ func (o OrderedAnswers) MarshalJSON() ([]byte, error) {
 		if i > 0 {
 			buf.WriteByte(',')
 		}
-		key, err := json.Marshal(item.Name)
+		key, err := marshalNoEscapeHTML(item.Name)
 		if err != nil {
 			return nil, err
 		}
-		val, err := json.Marshal(item.Answer)
+		val, err := marshalNoEscapeHTML(item.Answer)
 		if err != nil {
 			return nil, err
 		}
@@ -365,8 +357,7 @@ func buildAskAnswer(q classifier.Question, ans classifier.Answer, threshold *big
 
 	case ans.Extraction != nil:
 		out.Type = "extraction"
-		out.Value = ans.Extraction.Value
-		out.HasValue = true
+		out.Value = ptrAny(ans.Extraction.Value)
 		out.Guess = ans.Extraction.Guess
 		out.NullProbability = ans.Extraction.NullProbability
 		out.Span = ans.Extraction.Span
@@ -375,8 +366,7 @@ func buildAskAnswer(q classifier.Question, ans classifier.Answer, threshold *big
 
 	case ans.Estimate != nil:
 		out.Type = "estimate"
-		out.Value = ans.Estimate.Value
-		out.HasValue = true
+		out.Value = ptrAny(ans.Estimate.Value)
 		out.Mean = ans.Estimate.Mean
 		out.Median = ans.Estimate.Median
 		out.P10 = ans.Estimate.P10
@@ -389,8 +379,7 @@ func buildAskAnswer(q classifier.Question, ans classifier.Answer, threshold *big
 
 	case ans.Forecast != nil:
 		out.Type = "forecast"
-		out.Value = ans.Forecast.Value
-		out.HasValue = true
+		out.Value = ptrAny(ans.Forecast.Value)
 		out.NullProbability = ans.Forecast.NullProbability
 		out.Steps = ans.Forecast.Steps
 		parts := make([]string, len(ans.Forecast.Steps))

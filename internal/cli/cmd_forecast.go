@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/spachava753/gai/x/classifier"
@@ -45,6 +46,11 @@ func (a *App) runForecast(ctx context.Context, opts CommonOpts, args []string) (
 	}
 	finalizeCommonFlags(fs, &opts, extraHeaders, extraMedia)
 
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ExitUsage, usageErrorf("--name must not be empty")
+	}
+
 	est, err := buildEstimateSpec(minStr, maxStr, stepStr, scale, nullThreshold)
 	if err != nil {
 		return ExitUsage, err
@@ -53,8 +59,8 @@ func (a *App) runForecast(ctx context.Context, opts CommonOpts, args []string) (
 		return ExitUsage, usageErrorf("--horizon must be between 1 and 64")
 	}
 	interval = strings.TrimSpace(interval)
-	if interval == "" {
-		return ExitUsage, usageErrorf("--interval is required (step, minute, hour, day, week, month, quarter, year)")
+	if !slices.Contains([]string{"step", "minute", "hour", "day", "week", "month", "quarter", "year"}, interval) {
+		return ExitUsage, usageErrorf("invalid --interval %q (supported: step, minute, hour, day, week, month, quarter, year)", interval)
 	}
 
 	instruction := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -111,7 +117,7 @@ func (a *App) runForecast(ctx context.Context, opts CommonOpts, args []string) (
 
 	if opts.JSON {
 		out := ForecastOutputJSON{
-			Value:           ans.Forecast.Value,
+			Value:           ptrAny(ans.Forecast.Value),
 			NullProbability: ans.Forecast.NullProbability,
 			Steps:           ans.Forecast.Steps,
 			Confidence:      ans.Confidence,
@@ -130,27 +136,24 @@ func (a *App) runForecast(ctx context.Context, opts CommonOpts, args []string) (
 }
 
 func (a *App) runForecastBatch(ctx context.Context, opts CommonOpts, questions []classifier.Question) (int, error) {
+	ec, err := a.resolveClient(opts, questions)
+	if err != nil {
+		return ExitUsage, err
+	}
+	sharedMedia, err := a.loadMediaFiles(opts.Media)
+	if err != nil {
+		return ExitUsage, err
+	}
 	rc, err := a.openBatchReader(opts)
 	if err != nil {
 		return ExitUsage, err
 	}
 	defer rc.Close()
 
-	sharedMedia, err := a.loadMediaFiles(opts.Media)
-	if err != nil {
-		return ExitUsage, err
-	}
-	items, err := readBatchItems(rc, opts, sharedMedia)
-	if err != nil {
-		return ExitUsage, err
-	}
-	ec, err := a.resolveClient(opts, questions)
-	if err != nil {
-		return ExitUsage, err
-	}
-
-	hadErr, hadRefusal, err := runBatch(ctx, ec, items, questions, opts.Concurrency, opts.ContinueOnError, func(o batchOutcome) error {
+	reader := newBatchReader(rc, opts, sharedMedia)
+	hadErr, hadRefusal, err := runBatch(ctx, ec, reader, questions, opts.Concurrency, opts.ContinueOnError, func(o batchOutcome) error {
 		idx := o.item.Index
+		lineNum := o.item.LineNum
 		if o.err != nil {
 			if opts.JSON {
 				out := ForecastOutputJSON{Index: &idx, Error: formatError(o.err)}
@@ -159,11 +162,11 @@ func (a *App) runForecastBatch(ctx context.Context, opts CommonOpts, questions [
 				}
 				return writeJSONLine(a.Stdout, out)
 			}
-			fmt.Fprintf(a.Stderr, "decide: line %d: %s\n", idx+1, formatError(o.err))
+			fmt.Fprintf(a.Stderr, "decide: line %d: %s\n", lineNum, formatError(o.err))
 			return nil
 		}
 		if len(o.resp.Answers) != 1 {
-			return runtimeErrorf("line %d: provider returned %d answers, expected 1", idx+1, len(o.resp.Answers))
+			return runtimeErrorf("line %d: provider returned %d answers, expected 1", lineNum, len(o.resp.Answers))
 		}
 		ans := o.resp.Answers[0]
 		if ans.Refused {
@@ -184,12 +187,12 @@ func (a *App) runForecastBatch(ctx context.Context, opts CommonOpts, questions [
 			return nil
 		}
 		if ans.Forecast == nil {
-			return runtimeErrorf("line %d: provider returned non-forecast answer", idx+1)
+			return runtimeErrorf("line %d: provider returned non-forecast answer", lineNum)
 		}
 		if opts.JSON {
 			out := ForecastOutputJSON{
 				Index:           &idx,
-				Value:           ans.Forecast.Value,
+				Value:           ptrAny(ans.Forecast.Value),
 				NullProbability: ans.Forecast.NullProbability,
 				Steps:           ans.Forecast.Steps,
 				Confidence:      ans.Confidence,

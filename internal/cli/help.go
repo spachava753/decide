@@ -47,6 +47,7 @@ Commands:
   help       Show help for a command
 
 ` + commonFlagsHelp + `
+  -V, --version              Print version
 
 Environment Variables:
   DECIDE_PROVIDER         Default provider when --provider is omitted

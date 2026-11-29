@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,9 +48,6 @@ type CommonOpts struct {
 
 // bindCommonFlags registers common flags on fs, preserving values already parsed on root.
 func bindCommonFlags(fs *pflag.FlagSet, opts *CommonOpts) (extraHeaders, extraMedia *[]string) {
-	if opts.Concurrency == 0 {
-		opts.Concurrency = 1
-	}
 	eh := []string{}
 	em := []string{}
 	fs.StringVarP(&opts.Provider, "provider", "p", opts.Provider, "Provider: openai, cloudflare, typesafe, perplexity, openrouter (env: DECIDE_PROVIDER)")
@@ -302,70 +300,92 @@ func (a *App) openBatchReader(opts CommonOpts) (io.ReadCloser, error) {
 	return io.NopCloser(a.Stdin), nil
 }
 
-// batchItem is one item read from --lines or --ndjson.
+// batchItem is one item read lazily from --lines or --ndjson.
 type batchItem struct {
-	Index   int
+	Index   int // 0-based emitted record index
+	LineNum int // 1-based physical line number in the stream
 	RawLine string
 	Record  any // original decoded JSON value for --ndjson, or string for --lines
 	Input   classifier.Input
 }
 
-func readBatchItems(r io.Reader, opts CommonOpts, sharedMedia []gai.Block) ([]batchItem, error) {
+// batchReader incrementally decodes --lines or --ndjson items from an io.Reader
+// without buffering the entire stream to EOF.
+type batchReader struct {
+	scanner     *bufio.Scanner
+	opts        CommonOpts
+	sharedMedia []gai.Block
+	lineNum     int
+	index       int
+}
+
+func newBatchReader(r io.Reader, opts CommonOpts, sharedMedia []gai.Block) *batchReader {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxBatchLineBytes)
+	return &batchReader{
+		scanner:     scanner,
+		opts:        opts,
+		sharedMedia: sharedMedia,
+	}
+}
 
-	var items []batchItem
-	idx := 0
-	for scanner.Scan() {
-		line := scanner.Text()
-		if opts.NDJSON {
+func (br *batchReader) Next() (batchItem, bool, error) {
+	for br.scanner.Scan() {
+		br.lineNum++
+		line := br.scanner.Text()
+		if br.opts.NDJSON {
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "" {
 				continue
 			}
 			val, err := decodeJSONValue([]byte(trimmed))
 			if err != nil {
-				return nil, usageErrorf("line %d: invalid JSON: %v", idx+1, err)
+				return batchItem{Index: br.index, LineNum: br.lineNum}, false, usageErrorf("line %d: invalid JSON: %v", br.lineNum, err)
 			}
 			dataVal := val
-			if opts.Field != "" {
-				extracted, err := extractDotField(val, opts.Field)
+			if br.opts.Field != "" {
+				extracted, err := extractDotField(val, br.opts.Field)
 				if err != nil {
-					return nil, usageErrorf("line %d: %v", idx+1, err)
+					return batchItem{Index: br.index, LineNum: br.lineNum}, false, usageErrorf("line %d: %v", br.lineNum, err)
 				}
 				dataVal = extracted
 			}
 			if err := checkClassifierDataType(dataVal); err != nil {
-				return nil, usageErrorf("line %d: %v", idx+1, err)
+				return batchItem{Index: br.index, LineNum: br.lineNum}, false, usageErrorf("line %d: %v", br.lineNum, err)
 			}
-			items = append(items, batchItem{
-				Index:   idx,
+			item := batchItem{
+				Index:   br.index,
+				LineNum: br.lineNum,
 				RawLine: line,
 				Record:  val,
-				Input:   classifier.Input{Data: dataVal, Media: sharedMedia},
-			})
-		} else {
-			var data any = line
-			if opts.JSONInput {
-				parsed, err := decodeClassifierJSONData([]byte(line))
-				if err != nil {
-					return nil, usageErrorf("line %d: invalid JSON: %v", idx+1, err)
-				}
-				data = parsed
+				Input:   classifier.Input{Data: dataVal, Media: br.sharedMedia},
 			}
-			items = append(items, batchItem{
-				Index:   idx,
-				RawLine: line,
-				Record:  line,
-				Input:   classifier.Input{Data: data, Media: sharedMedia},
-			})
+			br.index++
+			return item, true, nil
 		}
-		idx++
+
+		var data any = line
+		if br.opts.JSONInput {
+			parsed, err := decodeClassifierJSONData([]byte(line))
+			if err != nil {
+				return batchItem{Index: br.index, LineNum: br.lineNum}, false, usageErrorf("line %d: invalid JSON: %v", br.lineNum, err)
+			}
+			data = parsed
+		}
+		item := batchItem{
+			Index:   br.index,
+			LineNum: br.lineNum,
+			RawLine: line,
+			Record:  line,
+			Input:   classifier.Input{Data: data, Media: br.sharedMedia},
+		}
+		br.index++
+		return item, true, nil
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, runtimeErrorf("read stream: %v", err)
+	if err := br.scanner.Err(); err != nil {
+		return batchItem{Index: br.index, LineNum: br.lineNum}, false, runtimeErrorf("read stream: %v", err)
 	}
-	return items, nil
+	return batchItem{}, false, nil
 }
 
 func decodeJSONValue(raw []byte) (any, error) {
@@ -419,27 +439,43 @@ func extractDotField(root any, path string) (any, error) {
 	return cur, nil
 }
 
-// parseExactProbability parses a decimal probability/threshold in [0, 1].
-func parseExactProbability(raw string) (*big.Rat, json.Number, error) {
+// parseExactNumber parses a bounded JSON number into *big.Rat, matching
+// gai/x/classifier's length and exponent guards to avoid excessive allocations.
+func parseExactNumber(raw string) (*big.Rat, json.Number, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || !json.Valid([]byte(trimmed)) || !strings.ContainsRune("-0123456789", rune(trimmed[0])) {
+	if len(trimmed) == 0 || len(trimmed) > 256 || !json.Valid([]byte(trimmed)) || !strings.ContainsRune("-0123456789", rune(trimmed[0])) {
 		return nil, "", fmt.Errorf("invalid number %q", raw)
+	}
+	if _, exponent, found := strings.Cut(strings.ToLower(trimmed), "e"); found {
+		n, err := strconv.Atoi(exponent)
+		if err != nil || n < -10000 || n > 10000 {
+			return nil, "", fmt.Errorf("numeric exponent out of range in %q", raw)
+		}
 	}
 	r, ok := new(big.Rat).SetString(trimmed)
 	if !ok {
 		return nil, "", fmt.Errorf("invalid number %q", raw)
 	}
+	return r, json.Number(trimmed), nil
+}
+
+// parseExactProbability parses a decimal probability/threshold in [0, 1].
+func parseExactProbability(raw string) (*big.Rat, json.Number, error) {
+	r, num, err := parseExactNumber(raw)
+	if err != nil {
+		return nil, "", err
+	}
 	if r.Sign() < 0 || r.Cmp(big.NewRat(1, 1)) > 0 {
 		return nil, "", fmt.Errorf("must be between 0 and 1, got %q", raw)
 	}
-	return r, json.Number(trimmed), nil
+	return r, num, nil
 }
 
 // compareProbability compares a provider's json.Number probability against threshold.
 // Returns true if prob >= threshold.
 func compareProbability(prob json.Number, threshold *big.Rat) (bool, error) {
-	r, ok := new(big.Rat).SetString(strings.TrimSpace(prob.String()))
-	if !ok {
+	r, _, err := parseExactNumber(prob.String())
+	if err != nil {
 		return false, fmt.Errorf("provider returned non-numeric probability %q", prob)
 	}
 	return r.Cmp(threshold) >= 0, nil

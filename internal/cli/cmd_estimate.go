@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/spachava753/gai/x/classifier"
 	"github.com/spf13/pflag"
@@ -40,6 +42,11 @@ func (a *App) runEstimate(ctx context.Context, opts CommonOpts, args []string) (
 		return ExitOK, nil
 	}
 	finalizeCommonFlags(fs, &opts, extraHeaders, extraMedia)
+
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ExitUsage, usageErrorf("--name must not be empty")
+	}
 
 	est, err := buildEstimateSpec(minStr, maxStr, stepStr, scale, nullThreshold)
 	if err != nil {
@@ -100,7 +107,7 @@ func (a *App) runEstimate(ctx context.Context, opts CommonOpts, args []string) (
 			conf = ans.Estimate.Confidence
 		}
 		out := EstimateOutputJSON{
-			Value:            ans.Estimate.Value,
+			Value:            ptrAny(ans.Estimate.Value),
 			Mean:             ans.Estimate.Mean,
 			Median:           ans.Estimate.Median,
 			P10:              ans.Estimate.P10,
@@ -123,27 +130,24 @@ func (a *App) runEstimate(ctx context.Context, opts CommonOpts, args []string) (
 }
 
 func (a *App) runEstimateBatch(ctx context.Context, opts CommonOpts, questions []classifier.Question) (int, error) {
+	ec, err := a.resolveClient(opts, questions)
+	if err != nil {
+		return ExitUsage, err
+	}
+	sharedMedia, err := a.loadMediaFiles(opts.Media)
+	if err != nil {
+		return ExitUsage, err
+	}
 	rc, err := a.openBatchReader(opts)
 	if err != nil {
 		return ExitUsage, err
 	}
 	defer rc.Close()
 
-	sharedMedia, err := a.loadMediaFiles(opts.Media)
-	if err != nil {
-		return ExitUsage, err
-	}
-	items, err := readBatchItems(rc, opts, sharedMedia)
-	if err != nil {
-		return ExitUsage, err
-	}
-	ec, err := a.resolveClient(opts, questions)
-	if err != nil {
-		return ExitUsage, err
-	}
-
-	hadErr, hadRefusal, err := runBatch(ctx, ec, items, questions, opts.Concurrency, opts.ContinueOnError, func(o batchOutcome) error {
+	reader := newBatchReader(rc, opts, sharedMedia)
+	hadErr, hadRefusal, err := runBatch(ctx, ec, reader, questions, opts.Concurrency, opts.ContinueOnError, func(o batchOutcome) error {
 		idx := o.item.Index
+		lineNum := o.item.LineNum
 		if o.err != nil {
 			if opts.JSON {
 				out := EstimateOutputJSON{Index: &idx, Error: formatError(o.err)}
@@ -152,11 +156,11 @@ func (a *App) runEstimateBatch(ctx context.Context, opts CommonOpts, questions [
 				}
 				return writeJSONLine(a.Stdout, out)
 			}
-			fmt.Fprintf(a.Stderr, "decide: line %d: %s\n", idx+1, formatError(o.err))
+			fmt.Fprintf(a.Stderr, "decide: line %d: %s\n", lineNum, formatError(o.err))
 			return nil
 		}
 		if len(o.resp.Answers) != 1 {
-			return runtimeErrorf("line %d: provider returned %d answers, expected 1", idx+1, len(o.resp.Answers))
+			return runtimeErrorf("line %d: provider returned %d answers, expected 1", lineNum, len(o.resp.Answers))
 		}
 		ans := o.resp.Answers[0]
 		if ans.Refused {
@@ -177,7 +181,7 @@ func (a *App) runEstimateBatch(ctx context.Context, opts CommonOpts, questions [
 			return nil
 		}
 		if ans.Estimate == nil {
-			return runtimeErrorf("line %d: provider returned non-estimate answer", idx+1)
+			return runtimeErrorf("line %d: provider returned non-estimate answer", lineNum)
 		}
 		if opts.JSON {
 			conf := ans.Confidence
@@ -186,7 +190,7 @@ func (a *App) runEstimateBatch(ctx context.Context, opts CommonOpts, questions [
 			}
 			out := EstimateOutputJSON{
 				Index:            &idx,
-				Value:            ans.Estimate.Value,
+				Value:            ptrAny(ans.Estimate.Value),
 				Mean:             ans.Estimate.Mean,
 				Median:           ans.Estimate.Median,
 				P10:              ans.Estimate.P10,
@@ -231,10 +235,57 @@ func buildEstimateSpec(minStr, maxStr, stepStr, scale, nullThreshold string) (cl
 	if err != nil {
 		return classifier.Estimate{}, usageErrorf("--max: %v", err)
 	}
+	scale = strings.TrimSpace(scale)
+	if scale != "" && scale != "linear" && scale != "log" {
+		return classifier.Estimate{}, usageErrorf("invalid --scale %q (supported: linear, log)", scale)
+	}
+
+	var dateGrid bool
+	switch low := minVal.(type) {
+	case json.Number:
+		high, ok := maxVal.(json.Number)
+		if !ok {
+			return classifier.Estimate{}, usageErrorf("--min and --max must both be numbers or both be YYYY-MM-DD dates")
+		}
+		l, _, lerr := parseExactNumber(low.String())
+		h, _, herr := parseExactNumber(high.String())
+		if lerr != nil || herr != nil || l.Cmp(h) >= 0 {
+			return classifier.Estimate{}, usageErrorf("--min must be less than --max")
+		}
+		if scale == "log" && l.Sign() <= 0 {
+			return classifier.Estimate{}, usageErrorf("--scale log requires positive --min")
+		}
+	case string:
+		dateGrid = true
+		high, ok := maxVal.(string)
+		if !ok {
+			return classifier.Estimate{}, usageErrorf("--min and --max must both be numbers or both be YYYY-MM-DD dates")
+		}
+		l, lerr := time.Parse(time.DateOnly, low)
+		h, herr := time.Parse(time.DateOnly, high)
+		if lerr != nil || herr != nil || !l.Before(h) {
+			return classifier.Estimate{}, usageErrorf("--min date must be before --max date")
+		}
+	}
+
 	stepVal, err := parseStep(stepStr)
 	if err != nil {
 		return classifier.Estimate{}, usageErrorf("--step: %v", err)
 	}
+	if stepVal != nil {
+		switch st := stepVal.(type) {
+		case json.Number:
+			n, _, serr := parseExactNumber(st.String())
+			if serr != nil || n.Sign() <= 0 {
+				return classifier.Estimate{}, usageErrorf("--step must be a positive number")
+			}
+		case string:
+			if !dateGrid || (st != "month" && st != "year") {
+				return classifier.Estimate{}, usageErrorf("--step %q requires YYYY-MM-DD date bounds", st)
+			}
+		}
+	}
+
 	nt, err := parseNullThresholdFlag(nullThreshold)
 	if err != nil {
 		return classifier.Estimate{}, err
@@ -243,7 +294,7 @@ func buildEstimateSpec(minStr, maxStr, stepStr, scale, nullThreshold string) (cl
 		Min:           minVal,
 		Max:           maxVal,
 		Step:          stepVal,
-		Scale:         strings.TrimSpace(scale),
+		Scale:         scale,
 		NullThreshold: nt,
 	}, nil
 }
