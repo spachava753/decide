@@ -42,6 +42,7 @@ Commands:
   forecast   Forecast a sequence of estimates on a grid [Clairic]
   box        Locate an object in an image [TypeSafe Jev 1.14+]
   ask        Answer multiple questions in a single request (JSON or flags)
+  skills     List and print bundled agent skill guides
   version    Print version
   help       Show help for a command
 
@@ -96,6 +97,8 @@ func subcommandHelp(name string) (string, bool) {
 		return boxHelp(), true
 	case "ask":
 		return askHelp(), true
+	case "skills":
+		return skillsHelp(), true
 	default:
 		return "", false
 	}
@@ -298,5 +301,32 @@ Examples:
     --score "urgency:low,medium,high:How urgent is this?" --json
 
   cat invoice.txt | decide ask -Q invoice_questions.json --json
+`
+}
+
+func skillsHelp() string {
+	return `decide skills - list and retrieve bundled agent skill content
+
+Usage:
+  decide skills [list|get] [flags]
+
+Subcommands:
+  list                       List bundled skills and their references (default)
+  get <name> [name...]       Print a skill's guide
+  get <name> --full          Print the skill guide plus all its references
+  get <name> --ref <ref>     Print one reference (repeatable, e.g. commands, providers, pipelines)
+  get --all                  Print every bundled skill
+
+Flags:
+  -j, --json                 Output as JSON
+  -h, --help                 Show help
+
+The bundled content always matches the installed decide binary version.
+
+Examples:
+  decide skills list
+  decide skills get core
+  decide skills get core --ref commands
+  decide skills get core --full
 `
 }

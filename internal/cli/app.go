@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -16,8 +17,19 @@ import (
 	"github.com/spachava753/decide/internal/provider"
 )
 
-// Version is the CLI version string. Can be overridden via -ldflags at build time.
-var Version = "v0.1.0"
+// Version is set at build time via -ldflags "-X github.com/spachava753/decide/internal/cli.Version=v0.1.0".
+// When left at "dev", resolvedVersion falls back to Go module build info.
+var Version = "dev"
+
+func resolvedVersion() string {
+	if Version != "" && Version != "dev" {
+		return Version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
 
 // Exit codes following Unix/POSIX conventions.
 const (
@@ -148,7 +160,7 @@ func (a *App) run(ctx context.Context, args []string) (int, error) {
 	}
 	finalizeCommonFlags(rootFS, &opts, rootHeaders, rootMedia)
 	if showVersion {
-		fmt.Fprintf(a.Stdout, "decide %s\n", Version)
+		fmt.Fprintf(a.Stdout, "decide %s\n", resolvedVersion())
 		return ExitOK, nil
 	}
 
@@ -165,8 +177,10 @@ func (a *App) run(ctx context.Context, args []string) (int, error) {
 	case "help":
 		return a.runHelp(subArgs)
 	case "version":
-		fmt.Fprintf(a.Stdout, "decide %s\n", Version)
+		fmt.Fprintf(a.Stdout, "decide %s\n", resolvedVersion())
 		return ExitOK, nil
+	case "skills":
+		return a.runSkills(opts, subArgs)
 	case "yes":
 		return a.runYes(ctx, opts, subArgs)
 	case "choose":

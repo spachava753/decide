@@ -747,7 +747,7 @@ func TestInputModesHeadersAndErrors(t *testing.T) {
 		if code := h.run("", "--version"); code != ExitOK || !strings.Contains(h.stdout.String(), "decide ") {
 			t.Fatalf("version failed: code=%d out=%q", code, h.stdout.String())
 		}
-		for _, sub := range []string{"yes", "choose", "score", "extract", "estimate", "forecast", "box", "ask"} {
+		for _, sub := range []string{"yes", "choose", "score", "extract", "estimate", "forecast", "box", "ask", "skills"} {
 			if code := h.run("", sub, "--help"); code != ExitOK || !strings.Contains(h.stdout.String(), "Usage:") {
 				t.Fatalf("%s --help failed: code=%d out=%q", sub, code, h.stdout.String())
 			}
@@ -817,4 +817,33 @@ func TestInputModesHeadersAndErrors(t *testing.T) {
 			t.Fatalf("got %d, want %d", code, ExitError)
 		}
 	})
+}
+
+func TestSkillsCommand(t *testing.T) {
+	h := newHarness(nil)
+
+	if code := h.run("", "skills", "list"); code != ExitOK || !strings.Contains(h.stdout.String(), "core") {
+		t.Fatalf("skills list failed: code=%d out=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	if code := h.run("", "skills", "list", "--json"); code != ExitOK || !strings.Contains(h.stdout.String(), `"name":"core"`) {
+		t.Fatalf("skills list --json failed: code=%d out=%q", code, h.stdout.String())
+	}
+	if code := h.run("", "skills", "get", "core"); code != ExitOK || !strings.Contains(h.stdout.String(), "# decide core") {
+		t.Fatalf("skills get core failed: code=%d out=%q", code, h.stdout.String())
+	}
+	if code := h.run("", "skills", "get", "core", "--full"); code != ExitOK || !strings.Contains(h.stdout.String(), "# Reference: Pipeline") {
+		t.Fatalf("skills get core --full failed: code=%d", code)
+	}
+	if code := h.run("", "skills", "get", "core", "--ref", "commands"); code != ExitOK || !strings.Contains(h.stdout.String(), "Exit codes") {
+		t.Fatalf("skills get core --ref commands failed: code=%d out=%q", code, h.stdout.String())
+	}
+	if code := h.run("", "skills", "get", "core", "--ref", "commands", "--json"); code != ExitOK || !strings.Contains(h.stdout.String(), `"ref":"commands"`) {
+		t.Fatalf("skills get --json failed: code=%d out=%q", code, h.stdout.String())
+	}
+	if code := h.run("", "skills", "get", "nonexistent"); code != ExitUsage {
+		t.Fatalf("expected ExitUsage for unknown skill, got %d", code)
+	}
+	if code := h.run("", "skills", "get", "core", "--full", "--ref", "commands"); code != ExitUsage {
+		t.Fatalf("expected ExitUsage for --full + --ref, got %d", code)
+	}
 }
