@@ -105,8 +105,12 @@ func (a *App) runModels(opts CommonOpts, args []string) (int, error) {
 			if e.APIKey == "" {
 				e.APIKey = "env:" + provider.APIKeyEnv[m.Provider]
 			}
-			if m.Provider == provider.OpenRouter && e.API == "" && m.Model != "" {
-				e.API = provider.OpenRouterAPI(m.Model, "")
+			if m.Provider == provider.OpenRouter && e.API == "" {
+				model := m.Model
+				if model == "" {
+					model = provider.DefaultModel(provider.OpenRouter, "", nil)
+				}
+				e.API = provider.OpenRouterAPI(model, "")
 			}
 			for kind, entry := range f.Defaults {
 				if entry == name {

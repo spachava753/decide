@@ -84,7 +84,7 @@ Environment Variables:
   CLOUDFLARE_ACCOUNT_ID   Cloudflare account ID (required for cloudflare)
   CLOUDFLARE_API_TOKEN    Cloudflare Workers AI token (clef / clairic)
   TYPESAFE_API_KEY        TypeSafe System One API key (jev-1.13.0 / jev-1.14.0)
-  PERPLEXITY_API_KEY      Perplexity Decisions API key (pplx-decider-v1.1-27b)
+  PERPLEXITY_API_KEY      Perplexity Decisions API key (pplx-decider-v1.1-27b / v1.3 for spans)
   OPENROUTER_API_KEY      OpenRouter API key (typesafe/jev-1.13, perplexity/..., liquid/...)
   LIQUID_API_KEY          Liquid AI decisions API key (d1.2)
 
@@ -425,7 +425,7 @@ Subcommands:
   list                       List bundled skills and their references (default)
   get <name> [name...]       Print a skill's guide
   get <name> --full          Print the skill guide plus all its references
-  get <name> --ref <ref>     Print one reference (repeatable, e.g. commands, providers, pipelines)
+  get <name> --ref <ref>     Print one reference (repeatable, e.g. commands, providers, config, pipelines)
   get --all                  Print every bundled skill
 
 Flags:

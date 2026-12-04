@@ -221,10 +221,11 @@ func ModelsThatCan(kind classifier.QuestionKind) []string {
 			continue
 		}
 		for _, m := range row.Models {
-			if m == anyModel {
+			label := row.Provider + " " + m
+			if m == anyModel || slices.Contains(out, label) {
 				continue
 			}
-			out = append(out, row.Provider+" "+m)
+			out = append(out, label)
 		}
 	}
 	return out

@@ -284,3 +284,15 @@ func TestResolveErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestModelsThatCanUnique(t *testing.T) {
+	for _, k := range AllKinds {
+		seen := map[string]bool{}
+		for _, m := range ModelsThatCan(k) {
+			if seen[m] {
+				t.Fatalf("%s: duplicate %q", k, m)
+			}
+			seen[m] = true
+		}
+	}
+}

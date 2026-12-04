@@ -83,6 +83,9 @@ api_key = "env:1BAD"`, "must name an environment variable"},
 		"short op ref": {`[models.a]
 provider = "openai"
 api_key = "op://vault"`, "op://vault/item/field"},
+		"empty op segment": {`[models.a]
+provider = "openai"
+api_key = "op://Vault/Item/"`, "op://vault/item/field"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

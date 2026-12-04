@@ -191,6 +191,27 @@ func TestCapabilityErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("entry hints require every question kind (F1)", func(t *testing.T) {
+		h := newHarness(echoAnswers)
+		h.env["DECIDE_CONFIG"] = "/cfg/mixed.toml"
+		h.files["/cfg/mixed.toml"] = []byte(`
+default = "cf"
+[models.cf]
+provider = "cloudflare"
+[models.jev]
+provider = "openrouter"
+model = "typesafe/jev-1.13"
+[models.liquid]
+provider = "liquid"
+`)
+		h.useRealResolve()
+		code := h.run("x", "ask", "--yes", "a:Good?", "--questions-json", `[{"name":"b","instructions":"Code","extraction":{"type":"text"}}]`)
+		msg := h.stderr.String()
+		if code != ExitUsage || !strings.Contains(msg, "configured entries that can: liquid (pass --use)") {
+			t.Fatalf("code=%d stderr=%s", code, msg)
+		}
+	})
+
 	t.Run("explicit provider without the kind", func(t *testing.T) {
 		h := newHarness(echoAnswers)
 		h.env["OPENAI_API_KEY"] = "sk"

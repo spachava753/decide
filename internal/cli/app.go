@@ -253,7 +253,7 @@ func (a *App) resolveClient(ctx context.Context, opts CommonOpts, questions []cl
 	if err != nil {
 		var capErr *provider.CapabilityError
 		if errors.As(err, &capErr) {
-			if names := a.entriesThatCan(opts, capErr.Kind); len(names) > 0 {
+			if names := a.entriesThatCan(opts, provider.Kinds(questions)); len(names) > 0 {
 				return execContext{}, usageErrorf("%v; configured entries that can: %s (pass --use)", err, strings.Join(names, ", "))
 			}
 		}

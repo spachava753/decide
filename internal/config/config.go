@@ -195,7 +195,8 @@ func checkRef(ref string, allowLiteral bool) error {
 		}
 		return nil
 	case strings.HasPrefix(ref, "op://"):
-		if strings.Count(strings.TrimPrefix(ref, "op://"), "/") < 2 {
+		parts := strings.Split(strings.TrimPrefix(ref, "op://"), "/")
+		if len(parts) < 3 || slices.Contains(parts, "") {
 			return fmt.Errorf("op:// reference must look like op://vault/item/field")
 		}
 		return nil

@@ -137,11 +137,11 @@ func readOpSecret(ctx context.Context, command, ref string) (string, error) {
 	return stdout.String(), nil
 }
 
-// entriesThatCan lists config entries whose model is known to answer kind.
-// Config errors are ignored; this only adds a hint to another error.
-func (a *App) entriesThatCan(opts CommonOpts, kind classifier.QuestionKind) []string {
+// entriesThatCan lists config entries whose model is known to answer every
+// kind. Config errors are ignored; this only adds a hint to another error.
+func (a *App) entriesThatCan(opts CommonOpts, kinds []classifier.QuestionKind) []string {
 	f, _, err := a.loadConfig(opts)
-	if err != nil || f == nil {
+	if err != nil || f == nil || len(kinds) == 0 {
 		return nil
 	}
 	var out []string
@@ -149,9 +149,16 @@ func (a *App) entriesThatCan(opts CommonOpts, kind classifier.QuestionKind) []st
 		m := f.Models[name]
 		model := m.Model
 		if model == "" {
-			model = provider.DefaultModel(m.Provider, m.API, []classifier.QuestionKind{kind})
+			model = provider.DefaultModel(m.Provider, m.API, kinds)
 		}
-		if provider.Capability(m.Provider, m.API, model, kind) == provider.SupportYes {
+		ok := true
+		for _, k := range kinds {
+			if provider.Capability(m.Provider, m.API, model, k) != provider.SupportYes {
+				ok = false
+				break
+			}
+		}
+		if ok {
 			out = append(out, name)
 		}
 	}
