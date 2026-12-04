@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"strings"
 	"sync"
@@ -50,7 +51,7 @@ func newHarness(fn func(context.Context, classifier.Request) (classifier.Respons
 		ReadFile: func(path string) ([]byte, error) {
 			data, ok := h.files[path]
 			if !ok {
-				return nil, fmt.Errorf("file not found: %s", path)
+				return nil, fmt.Errorf("file not found: %s: %w", path, fs.ErrNotExist)
 			}
 			return data, nil
 		},
@@ -312,8 +313,8 @@ func TestExtractEstimateForecastBoxCommands(t *testing.T) {
 		if code != ExitOK || h.stdout.String() != "2026-11-19\n" {
 			t.Fatalf("code=%d stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 		}
-		if h.lastCfg.Family != provider.FamilyClairic {
-			t.Fatalf("expected FamilyClairic, got %v", h.lastCfg.Family)
+		if k := h.lastCfg.Questions[0].Kind(); k != classifier.KindExtraction {
+			t.Fatalf("expected extraction question, got %v", k)
 		}
 
 		code = h.run("Names: alice, bob", "extract", "--type", "list", "--items", "text", "List names")
@@ -411,7 +412,7 @@ func TestExtractEstimateForecastBoxCommands(t *testing.T) {
 				Model: "jev-1.14.0",
 				Answers: []classifier.Answer{{
 					Name: req.Questions[0].Name,
-					Box:  &classifier.BoxAnswer{Top: "0.25", Bottom: "0.82", Left: "0.44", Right: "0.84"},
+					Box:  &classifier.BoxAnswer{Region: &classifier.Region{Top: "0.25", Bottom: "0.82", Left: "0.44", Right: "0.84"}},
 				}},
 			}, nil
 		})
@@ -427,8 +428,8 @@ func TestExtractEstimateForecastBoxCommands(t *testing.T) {
 		if code != ExitOK || h.stdout.String() != "0.25 0.82 0.44 0.84\n" {
 			t.Fatalf("code=%d stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 		}
-		if h.lastCfg.Family != provider.FamilyBox {
-			t.Fatalf("expected FamilyBox, got %v", h.lastCfg.Family)
+		if k := h.lastCfg.Questions[0].Kind(); k != classifier.KindBox {
+			t.Fatalf("expected box question, got %v", k)
 		}
 	})
 }

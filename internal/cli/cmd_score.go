@@ -56,7 +56,7 @@ func (a *App) runScore(ctx context.Context, opts CommonOpts, args []string) (int
 	if err != nil {
 		return ExitUsage, err
 	}
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}
@@ -105,7 +105,7 @@ func (a *App) runScore(ctx context.Context, opts CommonOpts, args []string) (int
 }
 
 func (a *App) runScoreBatch(ctx context.Context, opts CommonOpts, questions []classifier.Question, levels []classifier.ScoreLevel) (int, error) {
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}

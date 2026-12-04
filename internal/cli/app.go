@@ -77,18 +77,21 @@ type App struct {
 	IsTTY    func() bool
 	Resolve  Resolver
 	ReadFile func(string) ([]byte, error)
+	// ReadSecret resolves an op:// reference with the 1Password CLI command.
+	ReadSecret func(ctx context.Context, command, ref string) (string, error)
 }
 
 // DefaultApp constructs an App wired to standard OS streams, env, and gai providers.
 func DefaultApp() *App {
 	return &App{
-		Stdin:    os.Stdin,
-		Stdout:   os.Stdout,
-		Stderr:   os.Stderr,
-		Getenv:   os.Getenv,
-		IsTTY:    stdinIsTTY,
-		Resolve:  provider.Resolve,
-		ReadFile: os.ReadFile,
+		Stdin:      os.Stdin,
+		Stdout:     os.Stdout,
+		Stderr:     os.Stderr,
+		Getenv:     os.Getenv,
+		IsTTY:      stdinIsTTY,
+		Resolve:    provider.Resolve,
+		ReadFile:   os.ReadFile,
+		ReadSecret: readOpSecret,
 	}
 }
 
@@ -141,6 +144,9 @@ func (a *App) fillDefaults() {
 	}
 	if a.ReadFile == nil {
 		a.ReadFile = os.ReadFile
+	}
+	if a.ReadSecret == nil {
+		a.ReadSecret = readOpSecret
 	}
 }
 
@@ -195,8 +201,12 @@ func (a *App) run(ctx context.Context, args []string) (int, error) {
 		return a.runForecast(ctx, opts, subArgs)
 	case "box":
 		return a.runBox(ctx, opts, subArgs)
+	case "spans":
+		return a.runSpans(ctx, opts, subArgs)
 	case "ask":
 		return a.runAsk(ctx, opts, subArgs)
+	case "models":
+		return a.runModels(opts, subArgs)
 	default:
 		return ExitUsage, usageErrorf("unknown command %q\nRun 'decide --help' for usage.", cmd)
 	}
@@ -216,7 +226,7 @@ func (a *App) runHelp(args []string) (int, error) {
 }
 
 // resolveClient resolves the provider, model, timeout, headers, and safety ID.
-func (a *App) resolveClient(opts CommonOpts, questions []classifier.Question) (execContext, error) {
+func (a *App) resolveClient(ctx context.Context, opts CommonOpts, questions []classifier.Question) (execContext, error) {
 	timeout, err := opts.resolveTimeout(a.Getenv)
 	if err != nil {
 		return execContext{}, usageErrorf("%v", err)
@@ -232,18 +242,26 @@ func (a *App) resolveClient(opts CommonOpts, questions []classifier.Question) (e
 	if opts.Concurrency < 1 {
 		return execContext{}, usageErrorf("--concurrency must be at least 1")
 	}
-	res, err := a.Resolve(provider.Config{
-		Provider: opts.Provider,
-		Model:    opts.Model,
-		BaseURL:  opts.BaseURL,
-		Family:   provider.DetectFamily(questions),
-		Getenv:   a.Getenv,
-	})
+	pcfg, err := a.selectModel(opts, questions)
 	if err != nil {
+		return execContext{}, err
+	}
+	pcfg.ReadSecret = func(ref string) (string, error) {
+		return a.ReadSecret(ctx, a.opCommand(pcfg.opCommand), ref)
+	}
+	res, err := a.Resolve(pcfg.Config)
+	if err != nil {
+		var capErr *provider.CapabilityError
+		if errors.As(err, &capErr) {
+			if names := a.entriesThatCan(opts, capErr.Kind); len(names) > 0 {
+				return execContext{}, usageErrorf("%v; configured entries that can: %s (pass --use)", err, strings.Join(names, ", "))
+			}
+		}
 		return execContext{}, usageErrorf("%v", err)
 	}
 	return execContext{
 		classifier: res.Classifier,
+		entry:      res.Entry,
 		provider:   res.Provider,
 		model:      res.Model,
 		timeout:    timeout,
@@ -254,6 +272,7 @@ func (a *App) resolveClient(opts CommonOpts, questions []classifier.Question) (e
 
 type execContext struct {
 	classifier classifier.Classifier
+	entry      string
 	provider   string
 	model      string
 	timeout    time.Duration
@@ -275,8 +294,31 @@ func (e execContext) classify(ctx context.Context, input classifier.Input, quest
 		Input:            input,
 		Questions:        questions,
 	}
-	return e.classifier.Classify(callCtx, req)
+	resp, err := e.classifier.Classify(callCtx, req)
+	if err != nil {
+		var apiErr *gai.ApiErr
+		if errors.As(err, &apiErr) && isModelRejection(apiErr.StatusCode) {
+			return resp, &modelRejectedError{entry: e.entry, provider: e.provider, model: e.model, err: err}
+		}
+	}
+	return resp, err
 }
+
+// isModelRejection reports HTTP statuses providers use when a model cannot
+// answer a request (as opposed to auth, quota, or server failures).
+func isModelRejection(status int) bool {
+	return status == 400 || status == 404 || status == 422
+}
+
+// modelRejectedError names the model when a provider rejects a request with
+// a 4xx status, which is how providers report model-level capability gaps.
+type modelRejectedError struct {
+	entry, provider, model string
+	err                    error
+}
+
+func (e *modelRejectedError) Error() string { return formatError(e) }
+func (e *modelRejectedError) Unwrap() error { return e.err }
 
 func classifyErrorCode(err error) int {
 	var invalidErr gai.InvalidParameterErr
@@ -290,11 +332,30 @@ func classifyErrorCode(err error) int {
 	if errors.As(err, &unsupported) {
 		return ExitUsage
 	}
+	if errors.Is(err, classifier.ErrUnsupported) {
+		return ExitUsage
+	}
+	var capErr *provider.CapabilityError
+	if errors.As(err, &capErr) {
+		return ExitUsage
+	}
 	return ExitError
 }
 
 // formatError formats provider and validation errors cleanly without leaking credentials.
 func formatError(err error) string {
+	var rejected *modelRejectedError
+	if errors.As(err, &rejected) {
+		who := fmt.Sprintf("model %q (%s)", rejected.model, rejected.provider)
+		if rejected.entry != "" {
+			who = fmt.Sprintf("model entry %q (%s %s)", rejected.entry, rejected.provider, rejected.model)
+		}
+		return fmt.Sprintf("%s rejected the request: %s", who, formatError(rejected.err))
+	}
+	var unsupported *classifier.UnsupportedError
+	if errors.As(err, &unsupported) {
+		return fmt.Sprintf("%s can't do %s", unsupported.Provider, unsupported.Feature) + questionSuffix(unsupported.Question)
+	}
 	var apiErr *gai.ApiErr
 	if errors.As(err, &apiErr) {
 		msg := strings.TrimSpace(apiErr.Message)
@@ -307,4 +368,11 @@ func formatError(err error) string {
 		return fmt.Sprintf("%s API error: %s", apiErr.Provider, msg)
 	}
 	return err.Error()
+}
+
+func questionSuffix(name string) string {
+	if name == "" {
+		return ""
+	}
+	return fmt.Sprintf(" (question %q)", name)
 }
