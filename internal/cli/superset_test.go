@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spachava753/gai"
 	"github.com/spachava753/gai/x/classifier"
@@ -15,7 +16,7 @@ import (
 
 const testConfig = `
 default = "jev"
-op_command = "op-agent"
+command_timeout = "7s"
 
 [defaults]
 spans = "liquid"
@@ -23,28 +24,33 @@ spans = "liquid"
 [models.jev]
 provider = "openrouter"
 model = "typesafe/jev-1.13"
-api_key = "op://V/OpenRouter/key"
+api_key_command = "op read 'op://V/OpenRouter/key'"
 
 [models.liquid]
 provider = "liquid"
 model = "d1.2"
-api_key = "env:LIQUID_API_KEY"
+api_key_command = "printenv LIQUID_API_KEY"
 
 [models.clef]
 provider = "cloudflare"
-api_key = "env:CF_TOKEN"
-account_id = "env:CF_ACCOUNT"
+api_key_command = "printenv CF_TOKEN"
+account_id_command = "printenv CF_ACCOUNT"
 `
 
-type secretCall struct{ command, ref string }
+type commandCall struct {
+	command string
+	timeout time.Duration
+}
 
 // useRealResolve runs provider.Resolve (selection, capability checks, and
 // credential resolution) and swaps in the harness's fake classifier.
-func (h *testHarness) useRealResolve() *[]secretCall {
-	var calls []secretCall
-	h.app.ReadSecret = func(_ context.Context, command, ref string) (string, error) {
-		calls = append(calls, secretCall{command, ref})
-		return "secret-from-op", nil
+func (h *testHarness) useRealResolve() *[]commandCall {
+	var calls []commandCall
+	h.app.RunCommand = func(_ context.Context, command string, timeout time.Duration) (string, error) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		calls = append(calls, commandCall{command, timeout})
+		return "secret-from-command\n", nil
 	}
 	h.app.Resolve = func(cfg provider.Config) (provider.Resolved, error) {
 		h.lastCfg = cfg
@@ -85,7 +91,7 @@ func echoAnswers(_ context.Context, req classifier.Request) (classifier.Response
 }
 
 func TestConfigEntrySelection(t *testing.T) {
-	newH := func() (*testHarness, *[]secretCall) {
+	newH := func() (*testHarness, *[]commandCall) {
 		h := newHarness(echoAnswers)
 		withConfig(h)
 		h.env["LIQUID_API_KEY"] = "lq"
@@ -93,7 +99,7 @@ func TestConfigEntrySelection(t *testing.T) {
 		return h, h.useRealResolve()
 	}
 
-	t.Run("default entry resolves op reference with op_command", func(t *testing.T) {
+	t.Run("default entry runs only its own credential command, with command_timeout", func(t *testing.T) {
 		h, calls := newH()
 		if code := h.run("hi", "yes", "Greeting?"); code != ExitOK {
 			t.Fatalf("code=%d stderr=%s", code, h.stderr.String())
@@ -101,17 +107,29 @@ func TestConfigEntrySelection(t *testing.T) {
 		if h.requests[0].Model != "typesafe/jev-1.13" {
 			t.Fatalf("model = %q", h.requests[0].Model)
 		}
-		if len(*calls) != 1 || (*calls)[0] != (secretCall{"op-agent", "op://V/OpenRouter/key"}) {
-			t.Fatalf("secret calls = %+v", *calls)
+		want := commandCall{"op read 'op://V/OpenRouter/key'", 7 * time.Second}
+		if len(*calls) != 1 || (*calls)[0] != want {
+			t.Fatalf("command calls = %+v", *calls)
 		}
 	})
 
-	t.Run("DECIDE_OP_COMMAND overrides op_command", func(t *testing.T) {
+	t.Run("batch with concurrency runs the command once", func(t *testing.T) {
 		h, calls := newH()
-		h.env["DECIDE_OP_COMMAND"] = "op"
-		h.run("hi", "yes", "Greeting?")
-		if len(*calls) != 1 || (*calls)[0].command != "op" {
-			t.Fatalf("secret calls = %+v", *calls)
+		if code := h.run("a\nb\nc\nd\ne\nf\n", "yes", "--lines", "-c", "4", "Greeting?"); code != ExitOK {
+			t.Fatalf("code=%d stderr=%s", code, h.stderr.String())
+		}
+		if len(h.requests) != 6 || len(*calls) != 1 {
+			t.Fatalf("requests=%d command calls=%+v", len(h.requests), *calls)
+		}
+	})
+
+	t.Run("cloudflare entry runs both commands once each", func(t *testing.T) {
+		h, calls := newH()
+		if code := h.run("hi", "-u", "clef", "yes", "Greeting?"); code != ExitOK {
+			t.Fatalf("code=%d stderr=%s", code, h.stderr.String())
+		}
+		if len(*calls) != 2 || (*calls)[0].command != "printenv CF_TOKEN" || (*calls)[1].command != "printenv CF_ACCOUNT" {
+			t.Fatalf("command calls = %+v", *calls)
 		}
 	})
 
@@ -146,7 +164,7 @@ func TestConfigEntrySelection(t *testing.T) {
 			t.Fatalf("code=%d stderr=%s", code, h.stderr.String())
 		}
 		if len(*calls) != 0 {
-			t.Fatalf("op called: %+v", *calls)
+			t.Fatalf("credential command ran: %+v", *calls)
 		}
 	})
 
@@ -173,7 +191,7 @@ func TestConfigEntrySelection(t *testing.T) {
 }
 
 func TestCapabilityErrors(t *testing.T) {
-	t.Run("default entry can't do boxes: exit 2 before secrets or network", func(t *testing.T) {
+	t.Run("default entry can't do boxes: exit 2 before commands or network", func(t *testing.T) {
 		h := newHarness(echoAnswers)
 		withConfig(h)
 		calls := h.useRealResolve()
@@ -181,7 +199,7 @@ func TestCapabilityErrors(t *testing.T) {
 		h.app.IsTTY = func() bool { return true }
 		code := h.run("", "box", "--all", "--media", "img.png", "People")
 		if code != ExitUsage || len(h.requests) != 0 || len(*calls) != 0 {
-			t.Fatalf("code=%d requests=%d secrets=%d", code, len(h.requests), len(*calls))
+			t.Fatalf("code=%d requests=%d commands=%d", code, len(h.requests), len(*calls))
 		}
 		msg := h.stderr.String()
 		for _, want := range []string{`model entry "jev" (openrouter system-one typesafe/jev-1.13) can't do boxes`, "configured entries that can: liquid"} {
@@ -398,18 +416,21 @@ func TestModelsCommand(t *testing.T) {
 			t.Fatalf("models output missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "secret") {
-		t.Fatalf("models output leaks secrets:\n%s", out)
+	if strings.Contains(out, "secret") || strings.Contains(out, "printenv") || strings.Contains(out, "op read") {
+		t.Fatalf("models output leaks secrets or commands:\n%s", out)
 	}
 
 	if code := h.run("", "models", "--json"); code != ExitOK {
 		t.Fatalf("code=%d", code)
 	}
+	if strings.Contains(h.stdout.String(), "printenv") || strings.Contains(h.stdout.String(), "op read") {
+		t.Fatalf("models --json prints credential commands: %s", h.stdout.String())
+	}
 	var doc ModelsOutputJSON
 	if err := json.Unmarshal(h.stdout.Bytes(), &doc); err != nil || !doc.ConfigFound || doc.Default != "jev" || len(doc.Entries) != 3 {
 		t.Fatalf("doc=%+v err=%v", doc, err)
 	}
-	if e := doc.Entries[0]; e.Name != "clef" || e.APIKey != "env:CF_TOKEN" || strings.Join(e.Can, ",") != "predicate,choice,score,extraction,estimate,forecast" {
+	if e := doc.Entries[0]; e.Name != "clef" || e.APIKeyFrom != "api_key_command" || strings.Join(e.Can, ",") != "predicate,choice,score,extraction,estimate,forecast" {
 		t.Fatalf("clef entry = %+v", e)
 	}
 

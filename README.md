@@ -72,11 +72,11 @@ Add `-j`/`--json` for full probabilities, confidence, model, and usage (NDJSON i
 
 ## Config file and model entries
 
-Named model entries live in `$XDG_CONFIG_HOME/decide/config.toml` (or `~/.config/decide/config.toml`; override with `--config` or `DECIDE_CONFIG`). Each entry names a provider, an optional model and base URL, and a credential reference: `env:NAME` or a 1Password `op://` reference, read at call time. Literal keys are rejected.
+Named model entries live in `$XDG_CONFIG_HOME/decide/config.toml` (or `~/.config/decide/config.toml`; override with `--config` or `DECIDE_CONFIG`). Each entry names a provider, an optional model and base URL, and a shell command whose standard output is the API key. The file never holds the key, and `decide` doesn't depend on any secret store: the command can read an environment variable, a `.env` file, 1Password, `pass`, a keychain, or an HTTP endpoint. Fields that would hold a literal key (`api_key`, `account_id`) are rejected.
 
 ```toml
 default = "jev"
-op_command = "op"            # 1Password CLI for op:// references
+command_timeout = "30s"      # limit for each credential command (default 30s)
 
 [defaults]                   # optional: entry per question kind
 extraction = "clairic"
@@ -85,27 +85,34 @@ spans = "liquid"
 [models.jev]
 provider = "openrouter"
 model = "typesafe/jev-1.13"
-api_key = "op://Private/OpenRouter/credential"
+api_key_command = "op read 'op://Private/OpenRouter/credential'"   # 1Password
 
 [models.clef]
 provider = "cloudflare"
 model = "@cf/cloudflare/clef"
-api_key = "env:CLOUDFLARE_API_TOKEN"
-account_id = "env:CLOUDFLARE_ACCOUNT_ID"
+api_key_command = "printenv CLOUDFLARE_API_TOKEN"                 # environment variable
+account_id_command = "printenv CLOUDFLARE_ACCOUNT_ID"
 
 [models.clairic]
 provider = "cloudflare"
-model = "@cf/cloudflare/clairic"
+model = "@cf/cloudflare/clairic"                                   # no command: CLOUDFLARE_* variables
 
 [models.liquid]
 provider = "liquid"
 model = "d1.2"
-api_key = "env:LIQUID_API_KEY"
+api_key_command = "sed -n 's/^LIQUID_API_KEY=//p' ~/.config/decide/.env"   # .env file
+
+[models.pplx]
+provider = "perplexity"
+model = "pplx-decider-v1.3"
+api_key_command = "curl -fsS https://vault.example/v1/perplexity-key"     # HTTP fetch
 ```
+
+`decide` runs each command with `sh -c`, uses its standard output with surrounding whitespace trimmed, and treats empty output, a non-zero exit, or a timeout as an error that names the entry and field and shows the command's stderr (never its stdout). Commands run only for the selected entry, only after the capability check below passes, and at most once per invocation, even in batch mode. An entry without a command reads the provider's usual environment variable.
 
 Pick an entry per call with `-u`/`--use` (or `DECIDE_USE`). Without it, `decide` uses the `[defaults]` entry for the question kind, then `default`. `-p`/`--provider` and `DECIDE_PROVIDER` still work as before and bypass the config. `decide models` shows each entry and the question kinds its model can do. The full format is in `decide skills get core --ref config`.
 
-Before any network call or secret lookup, `decide` checks the chosen model against its capability matrix and exits `2` with a message such as `model entry "jev" (openrouter system-one typesafe/jev-1.13) can't do spans questions ... configured entries that can: liquid`. When a provider itself rejects a model (HTTP 400/404/422), the error names the model.
+Before any network call or credential command, `decide` checks the chosen model against its capability matrix and exits `2` with a message such as `model entry "jev" (openrouter system-one typesafe/jev-1.13) can't do spans questions ... configured entries that can: liquid`. When a provider itself rejects a model (HTTP 400/404/422), the error names the model.
 
 ## Providers and environment variables
 
@@ -124,7 +131,7 @@ Every provider answers `yes`, `choose`, and `score` (Clairic excepted). `decide 
 
 Clairic stays the first choice for `extract` and `estimate` because it supports every extraction type and estimate option and also forecasts; Liquid supports a subset, so it is used when it is the only one configured or when a single `ask` call mixes these with yes/choose/score questions (which Clairic can't). Set `[defaults] extraction = "liquid"` to prefer Liquid.
 
-Optional defaults: `DECIDE_PROVIDER`, `DECIDE_MODEL`, `DECIDE_BASE_URL` (these three apply only when no entry is selected), `DECIDE_TIMEOUT` (default `30s`), `DECIDE_SAFETY_ID`, `DECIDE_OP_COMMAND`.
+Optional defaults: `DECIDE_PROVIDER`, `DECIDE_MODEL`, `DECIDE_BASE_URL` (these three apply only when no entry is selected), `DECIDE_TIMEOUT` (default `30s`), `DECIDE_SAFETY_ID`.
 
 ## Exit codes
 

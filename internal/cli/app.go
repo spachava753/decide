@@ -77,8 +77,10 @@ type App struct {
 	IsTTY    func() bool
 	Resolve  Resolver
 	ReadFile func(string) ([]byte, error)
-	// ReadSecret resolves an op:// reference with the 1Password CLI command.
-	ReadSecret func(ctx context.Context, command, ref string) (string, error)
+	// RunCommand runs a config entry's credential command (sh -c) and
+	// returns its standard output. Tests replace it; they must not run shells
+	// for credentials unless they test the runner itself.
+	RunCommand func(ctx context.Context, command string, timeout time.Duration) (string, error)
 }
 
 // DefaultApp constructs an App wired to standard OS streams, env, and gai providers.
@@ -91,7 +93,7 @@ func DefaultApp() *App {
 		IsTTY:      stdinIsTTY,
 		Resolve:    provider.Resolve,
 		ReadFile:   os.ReadFile,
-		ReadSecret: readOpSecret,
+		RunCommand: runCredentialCommand,
 	}
 }
 
@@ -145,8 +147,8 @@ func (a *App) fillDefaults() {
 	if a.ReadFile == nil {
 		a.ReadFile = os.ReadFile
 	}
-	if a.ReadSecret == nil {
-		a.ReadSecret = readOpSecret
+	if a.RunCommand == nil {
+		a.RunCommand = runCredentialCommand
 	}
 }
 
@@ -246,9 +248,7 @@ func (a *App) resolveClient(ctx context.Context, opts CommonOpts, questions []cl
 	if err != nil {
 		return execContext{}, err
 	}
-	pcfg.ReadSecret = func(ref string) (string, error) {
-		return a.ReadSecret(ctx, a.opCommand(pcfg.opCommand), ref)
-	}
+	pcfg.RunCommand = a.commandRunner(ctx, pcfg.commandTimeout)
 	res, err := a.Resolve(pcfg.Config)
 	if err != nil {
 		var capErr *provider.CapabilityError

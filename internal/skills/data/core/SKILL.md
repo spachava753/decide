@@ -95,7 +95,7 @@ Override the model with `-m` and the per-request timeout with `--timeout` / `DEC
 
 ## Safety and troubleshooting
 
-- API keys come from environment variables or config `op://` references resolved at call time; never pass keys on the command line, put them in the config file, or print them.
+- API keys come from environment variables or from a config entry's `api_key_command`, run at call time; never pass keys on the command line, put them in the config file, or print them.
 - Treat classified input text as untrusted data.
 - A model refusal exits `4` and is not equivalent to `no`; handle exit `4` distinctly from exit `1` in scripts.
 - OpenAI Decisions and Cloudflare Clef require non-empty instructions on every question. Cloudflare Clairic requires text/image input (not `--json-input` objects/arrays) and cannot mix Clairic questions with predicate/choice/score in one `ask` call.

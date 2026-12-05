@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spachava753/gai/x/classifier"
@@ -18,7 +19,7 @@ import (
 // selection is the provider.Config for a call plus settings from the config file.
 type selection struct {
 	provider.Config
-	opCommand string
+	commandTimeout time.Duration
 }
 
 // loadConfig reads the config file chosen by --config, DECIDE_CONFIG, or the
@@ -42,7 +43,7 @@ func (a *App) loadConfig(opts CommonOpts) (*config.File, string, error) {
 //  5. the config file's [defaults] entry for the question kinds, then default
 //  6. auto-detection from provider API key environment variables
 func (a *App) selectModel(opts CommonOpts, questions []classifier.Question) (selection, error) {
-	sel := selection{Config: provider.Config{
+	sel := selection{commandTimeout: config.DefaultCommandTimeout, Config: provider.Config{
 		Provider:  opts.Provider,
 		Model:     opts.Model,
 		BaseURL:   opts.BaseURL,
@@ -76,7 +77,7 @@ func (a *App) selectModel(opts CommonOpts, questions []classifier.Question) (sel
 		}
 		return sel, nil
 	}
-	sel.opCommand = f.OpCommand
+	sel.commandTimeout = f.Timeout()
 	if use == "" {
 		var kinds []string
 		for _, k := range provider.Kinds(questions) {
@@ -98,43 +99,65 @@ func (a *App) selectModel(opts CommonOpts, questions []classifier.Question) (sel
 	return sel, nil
 }
 
-// opCommand returns the 1Password CLI to run: DECIDE_OP_COMMAND, then the
-// config file's op_command, then "op".
-func (a *App) opCommand(fromConfig string) string {
-	if c := strings.TrimSpace(a.Getenv("DECIDE_OP_COMMAND")); c != "" {
-		return c
-	}
-	if c := strings.TrimSpace(fromConfig); c != "" {
-		return c
-	}
-	return "op"
-}
+// maxCommandStderr bounds the stderr quoted in a credential command error.
+const maxCommandStderr = 500
 
-const opReadTimeout = 2 * time.Minute
-
-// readOpSecret runs `<command> read --no-newline <ref>` and returns stdout.
-// The secret is never included in errors; the command's stderr is.
-func readOpSecret(ctx context.Context, command, ref string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, opReadTimeout)
+// runCredentialCommand runs command with `sh -c` and returns its standard
+// output. Stdin is /dev/null (decide's own stdin is the classifier input).
+// The child inherits the environment. On timeout the whole process group is
+// killed. Errors include the exit status and stderr, never stdout.
+func runCredentialCommand(ctx context.Context, command string, timeout time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, command, "read", "--no-newline", ref)
+	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if errors.Is(err, exec.ErrNotFound) {
-			return "", fmt.Errorf("1Password CLI %q not found (install it, or set op_command in the config file or DECIDE_OP_COMMAND)", command)
-		}
-		msg := strings.TrimSpace(stderr.String())
-		if len(msg) > 300 {
-			msg = msg[:300] + "..."
-		}
-		if msg == "" {
-			return "", fmt.Errorf("%s read: %w", command, err)
-		}
-		return "", fmt.Errorf("%s read: %w: %s", command, err, msg)
+	cmd.WaitDelay = time.Second
+	setProcessGroup(cmd)
+	err := cmd.Run()
+	if err == nil {
+		return stdout.String(), nil
 	}
-	return stdout.String(), nil
+	msg := strings.TrimSpace(stderr.String())
+	if len(msg) > maxCommandStderr {
+		msg = msg[:maxCommandStderr] + "..."
+	}
+	if msg != "" {
+		msg = ": " + msg
+	}
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return "", fmt.Errorf("timed out after %s%s", timeout, msg)
+	case ctx.Err() != nil:
+		return "", fmt.Errorf("was canceled")
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return "", fmt.Errorf("exited with status %d%s", exitErr.ExitCode(), msg)
+	}
+	return "", fmt.Errorf("could not run sh: %v%s", err, msg)
+}
+
+// commandRunner returns a provider.Config.RunCommand that runs each distinct
+// command at most once per invocation, however many times it is resolved.
+func (a *App) commandRunner(ctx context.Context, timeout time.Duration) func(string) (string, error) {
+	type result struct {
+		out string
+		err error
+	}
+	var mu sync.Mutex
+	done := map[string]result{}
+	return func(command string) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r, ok := done[command]; ok {
+			return r.out, r.err
+		}
+		out, err := a.RunCommand(ctx, command, timeout)
+		done[command] = result{out, err}
+		return out, err
+	}
 }
 
 // entriesThatCan lists config entries whose model is known to answer every

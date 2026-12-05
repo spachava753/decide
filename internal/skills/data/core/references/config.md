@@ -1,6 +1,6 @@
 # Reference: Config File and Model Entries
 
-`decide` reads named model entries from a TOML config file. Each entry names a provider, an optional model and base URL, and where to find its API key. The file holds references to credentials, never the credentials themselves.
+`decide` reads named model entries from a TOML config file. Each entry names a provider, an optional model and base URL, and a shell command that prints its API key. The file never holds the secret itself, and `decide` doesn't depend on any particular secret store: the command can read an environment variable, a `.env` file, 1Password, `pass`, a keychain, or an HTTP endpoint.
 
 ## Location
 
@@ -14,8 +14,8 @@
 # Entry used when --use is omitted.
 default = "jev"
 
-# 1Password CLI used for op:// references (default "op"; DECIDE_OP_COMMAND overrides).
-op_command = "op"
+# Limit for each credential command (Go duration; default "30s").
+command_timeout = "30s"
 
 # Optional: entry per question kind when --use is omitted. Overrides `default`.
 # Kinds: predicate, choice, multi_choice, score, box, boxes, spans, extraction, estimate, forecast.
@@ -30,27 +30,33 @@ spans = "liquid"
 [models.jev]
 provider = "openrouter"            # openai, cloudflare, typesafe, perplexity, openrouter, liquid
 model = "typesafe/jev-1.13"        # optional; default depends on provider and question kind
-api_key = "op://Private/OpenRouter/credential"
+api_key_command = "op read 'op://Private/OpenRouter/credential'"   # 1Password
 
 [models.clef]
 provider = "cloudflare"
 model = "@cf/cloudflare/clef"
-api_key = "env:CLOUDFLARE_API_TOKEN"
-account_id = "env:CLOUDFLARE_ACCOUNT_ID"   # env:NAME, op://..., or the literal ID
+api_key_command = "printenv CLOUDFLARE_API_TOKEN"                   # an environment variable
+account_id_command = "printenv CLOUDFLARE_ACCOUNT_ID"
 
 [models.clairic]
 provider = "cloudflare"
-model = "@cf/cloudflare/clairic"           # api_key/account_id default to the CLOUDFLARE_* variables
+model = "@cf/cloudflare/clairic"   # no commands: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID
 
 [models.liquid]
 provider = "liquid"
 model = "d1.2"
-api_key = "env:LIQUID_API_KEY"
+api_key_command = "sed -n 's/^LIQUID_API_KEY=//p' ~/.config/decide/.env"   # a .env file
+
+[models.pplx]
+provider = "perplexity"
+model = "pplx-decider-v1.3"
+api_key_command = "curl -fsS -H \"Authorization: Bearer $VAULT_TOKEN\" https://vault.example/v1/perplexity"   # HTTP
 
 [models.pplx-or]
 provider = "openrouter"
 model = "perplexity/pplx-decider-v1.2"
-api = "decisions"                          # openrouter only: "system-one" or "decisions"
+api = "decisions"                  # openrouter only: "system-one" or "decisions"
+api_key_command = "pass show openrouter"
 ```
 
 Fields per entry:
@@ -60,14 +66,19 @@ Fields per entry:
 | `provider` | yes | `openai`, `cloudflare`, `typesafe`, `perplexity`, `openrouter`, or `liquid` |
 | `model` | no | Model name; omitted means the provider default for the question kind (same defaults as `-p`) |
 | `base_url` | no | Custom API base URL including its prefix (e.g. `/v1`) |
-| `api_key` | no | `env:NAME` or `op://vault/item/field`; omitted means the provider's usual variable (`OPENAI_API_KEY`, `LIQUID_API_KEY`, ...) |
-| `account_id` | no | Cloudflare only: `env:NAME`, `op://...`, or the literal account ID; omitted means `CLOUDFLARE_ACCOUNT_ID` |
+| `api_key_command` | no | Shell command that prints the API key; omitted means the provider's usual variable (`OPENAI_API_KEY`, `LIQUID_API_KEY`, ...) |
+| `account_id_command` | no | Cloudflare only: shell command that prints the account ID; omitted means `CLOUDFLARE_ACCOUNT_ID` |
 | `api` | no | OpenRouter only: `system-one` (`/api/v1`) or `decisions` (`/api/alpha`); omitted means `decisions` for `perplexity/` and `liquid/` models, `system-one` otherwise |
 
-Rules:
+## Credential commands
 
-- Literal API keys are rejected. Unknown keys are errors, so typos fail loudly.
-- `op://` references run `<op_command> read --no-newline <ref>` only when that entry is used, after the capability check passes and before the request is sent. Use a 1Password service account (for example a wrapper like `op-agent`) for unattended runs.
+- `decide` runs the command with `sh -c '<command>'` (POSIX `sh`, so quoting, pipes, `$VAR` expansion, and `~` work), in decide's working directory and environment. Its stdin is `/dev/null`: decide's own stdin is the classifier input.
+- The secret is the command's standard output with surrounding whitespace trimmed. Empty output is an error.
+- A non-zero exit is an error that names the entry and field and shows the command's stderr (up to 500 bytes), e.g. `model entry "jev": api_key_command exited with status 1: [ERROR] not signed in`. It never shows stdout or the command text, because either may contain the secret.
+- Each command has a timeout (`command_timeout`, default `30s`); on timeout its whole process group is killed. Raise the timeout if your secret store prompts for unlock.
+- Commands run lazily: only for the entry actually selected, only after the capability check passes, and at most once per invocation, even with `--lines`/`--ndjson` and `-c`.
+- Setting `api_key`, `account_id`, `token`, or `api_token` in an entry is rejected so a pasted key can't end up in the file. Unknown keys are errors, so typos fail loudly.
+- Without a command, an entry reads the same environment variable `-p` would (`OPENAI_API_KEY`, `CLOUDFLARE_API_TOKEN`, ...), so the common case needs no boilerplate.
 - Entry names may contain letters, digits, `.`, `_`, and `-`.
 
 ## Choosing a model per call
@@ -85,7 +96,7 @@ Precedence, highest first:
 
 ## Capability check
 
-Before resolving credentials or sending anything, `decide` checks the chosen provider route and model against its built-in capability matrix (`decide models --known`) and exits `2` with a message such as:
+Before running credential commands or sending anything, `decide` checks the chosen provider route and model against its built-in capability matrix (`decide models --known`) and exits `2` with a message such as:
 
 ```text
 decide: model entry "jev" (openrouter system-one typesafe/jev-1.13) can't do spans questions (question "spans"); ... known models that can: perplexity pplx-decider-v1.3, ..., liquid d1.2, ...; configured entries that can: liquid (pass --use)
@@ -93,4 +104,4 @@ decide: model entry "jev" (openrouter system-one typesafe/jev-1.13) can't do spa
 
 Models not in the matrix are sent as-is; the provider decides. When a provider rejects a request with HTTP 400, 404, or 422 (how providers report a model that can't answer a question kind), the error names the model: `model entry "liquid" (liquid d1) rejected the request: liquid API error (422): ...` (exit `3`). Option-level gaps that `gai` detects before sending, such as `--integer` on Liquid, exit `2`: `liquid can't do Extraction.Integer (question "value")`.
 
-`decide models` lists configured entries, the default, and what each can do (`kind?` = not in the matrix). It reads no secrets and makes no network calls.
+`decide models` lists configured entries, the default, and what each can do (`kind?` = not in the matrix). It runs no credential commands, prints no command text, and makes no network calls; `--json` reports `api_key_from` as `api_key_command` or the environment variable used.

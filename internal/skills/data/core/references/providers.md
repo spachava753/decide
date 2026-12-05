@@ -29,7 +29,7 @@
 | `openrouter` | `OPENROUTER_API_KEY` | `typesafe/jev-1.13` |
 | `liquid` | `LIQUID_API_KEY` | `d1.2` |
 
-Config entries can name any env var or a 1Password `op://` reference instead (see `--ref config`).
+Config entries can instead get each key from a shell command (`api_key_command`, see `--ref config`).
 
 ## Auto-detection
 

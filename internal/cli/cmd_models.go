@@ -20,7 +20,7 @@ type ModelEntryJSON struct {
 	API        string   `json:"api,omitempty"`
 	Model      string   `json:"model,omitempty"`
 	BaseURL    string   `json:"base_url,omitempty"`
-	APIKey     string   `json:"api_key"`
+	APIKeyFrom string   `json:"api_key_from"`
 	Default    bool     `json:"default,omitempty"`
 	DefaultFor []string `json:"default_for,omitempty"`
 	Can        []string `json:"can"`
@@ -98,12 +98,13 @@ func (a *App) runModels(opts CommonOpts, args []string) (int, error) {
 				API:      m.API,
 				Model:    m.Model,
 				BaseURL:  m.BaseURL,
-				APIKey:   m.APIKey,
 				Default:  f.Default == name,
 				Can:      []string{},
 			}
-			if e.APIKey == "" {
-				e.APIKey = "env:" + provider.APIKeyEnv[m.Provider]
+			// Describe the source without printing the command, which may embed a token.
+			e.APIKeyFrom = "api_key_command"
+			if m.APIKeyCommand == "" {
+				e.APIKeyFrom = "$" + provider.APIKeyEnv[m.Provider]
 			}
 			if m.Provider == provider.OpenRouter && e.API == "" {
 				model := m.Model

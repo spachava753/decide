@@ -30,13 +30,13 @@ Override version explicitly when needed: `make build VERSION=v0.1.0`.
 - **No live API calls in `go test`**: unit tests must stay completely offline using a fake `classifier.Classifier` injected via `App.Resolve`.
 - **Keep skills in sync**: when changing commands, flags, providers, config format, or exit codes, update `internal/skills/data/core/` alongside `--help` and `README.md`. Leave `skills/decide/SKILL.md` as a small discovery stub.
 - **Keep the capability matrix in sync** with gai's `x/classifier/design.md#capability-matrix` when gai adds models or question kinds (`internal/provider/capabilities.go` and `references/providers.md`).
-- **Secrets**: API keys come from environment variables or config `op://` references resolved at call time (never flags, never literal values in the config file). Never print or log keys/tokens/account IDs, and never commit live response captures containing account metadata. Tests must fake `App.ReadSecret`; they must not run `op`.
-- **Manual live smoke checks** (optional, using gitignored `live.op.env`, which holds 1Password references for `OPENAI_API_KEY`, `CLOUDFLARE_*`, `OPENROUTER_API_KEY`, and `LIQUID_API_KEY`). `op-agent run` fails if any referenced item is missing, so drop a line from a copy of the file if needed. Pass `</dev/null` or `-i` when stdin is an open pipe.
+- **Secrets**: API keys come from environment variables or a config entry's credential command (`api_key_command`, `account_id_command`, run with `sh -c`); never flags, never literal values in the config file, and no built-in dependency on any secret store. Never print or log keys/tokens/account IDs or credential command text, and never commit live response captures containing account metadata. Tests fake `App.RunCommand`, except the runner tests in `internal/cli/command_test.go`, which run harmless local commands.
+- **Manual live smoke checks** (optional; a dev convenience, not a product dependency: gitignored `live.op.env` holds 1Password references for `OPENAI_API_KEY`, `CLOUDFLARE_*`, `OPENROUTER_API_KEY`, and `LIQUID_API_KEY`). `op-agent run` fails if any referenced item is missing, so drop a line from a copy of the file if needed. Pass `</dev/null` or `-i` when stdin is an open pipe.
 
 ```sh
 op-agent run --env-file live.op.env -- decide -p openai yes "Is this a greeting?" -i "Hello there!"
 op-agent run --env-file live.op.env -- decide -p cloudflare yes "Is this a greeting?" -i "Hello there!"
 op-agent run --env-file live.op.env -- decide -p liquid spans "Names" -i "Ada wrote to Bob"
-# Config entries can resolve op:// references themselves: set op_command = "op-agent".
+# Config entries can fetch keys themselves, e.g. api_key_command = "op-agent read 'op://Agent Secrets/OpenRouter/API Key'".
 decide --config /path/to/test-config.toml models
 ```

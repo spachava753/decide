@@ -43,7 +43,7 @@ func TestListAndGet(t *testing.T) {
 		}
 	}
 
-	if body, err := GetRef("core", "config"); err != nil || !strings.Contains(body, "op_command") {
+	if body, err := GetRef("core", "config"); err != nil || !strings.Contains(body, "api_key_command") {
 		t.Fatalf("GetRef(core, config) failed: err=%v", err)
 	}
 

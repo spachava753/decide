@@ -58,12 +58,12 @@ type Entry struct {
 	Provider string
 	Model    string
 	BaseURL  string
-	// APIKey is a credential reference: "env:NAME" or an op:// reference.
+	// APIKeyCommand is a shell command whose standard output is the API key.
 	// Empty means the provider's default environment variable.
-	APIKey string
-	// AccountID is a Cloudflare account ID: "env:NAME", an op:// reference,
-	// or a literal ID. Empty means CLOUDFLARE_ACCOUNT_ID.
-	AccountID string
+	APIKeyCommand string
+	// AccountIDCommand is a shell command whose standard output is the
+	// Cloudflare account ID. Empty means CLOUDFLARE_ACCOUNT_ID.
+	AccountIDCommand string
 	// API selects OpenRouter's protocol: APISystemOne or APIDecisions.
 	API string
 }
@@ -118,8 +118,10 @@ type Config struct {
 	Questions []classifier.Question
 	Client    *http.Client
 	Getenv    func(string) string
-	// ReadSecret resolves an op:// reference. Nil makes op:// references an error.
-	ReadSecret func(ref string) (string, error)
+	// RunCommand runs an entry's credential command and returns its standard
+	// output. Resolve calls it only for the selected entry, after the
+	// capability check. Nil makes credential commands an error.
+	RunCommand func(command string) (string, error)
 }
 
 // Resolved holds the constructed classifier client and resolved identifiers.
@@ -133,7 +135,8 @@ type Resolved struct {
 
 // Resolve selects a provider and model, checks the model against the
 // capability matrix, resolves credentials, and builds the gai classifier.
-// It makes no network calls; op:// references run the configured reader.
+// It makes no network calls; an entry's credential commands run through
+// cfg.RunCommand.
 func Resolve(cfg Config) (Resolved, error) {
 	getenv := cfg.Getenv
 	if getenv == nil {
@@ -143,12 +146,12 @@ func Resolve(cfg Config) (Resolved, error) {
 
 	var (
 		name, model, baseURL, api, entryName string
-		apiKeyRef, accountRef                string
+		apiKeyCmd, accountCmd                string
 	)
 	if e := cfg.Entry; e != nil {
 		entryName = e.Name
 		name, model, baseURL, api = e.Provider, e.Model, e.BaseURL, e.API
-		apiKeyRef, accountRef = e.APIKey, e.AccountID
+		apiKeyCmd, accountCmd = e.APIKeyCommand, e.AccountIDCommand
 		if m := strings.TrimSpace(cfg.Model); m != "" {
 			model = m
 		}
@@ -195,10 +198,7 @@ func Resolve(cfg Config) (Resolved, error) {
 		return Resolved{}, err
 	}
 
-	if apiKeyRef == "" {
-		apiKeyRef = "env:" + APIKeyEnv[name]
-	}
-	apiKey, err := resolveRef(apiKeyRef, getenv, cfg.ReadSecret, name, "API key")
+	apiKey, err := credential(entryName, "api_key_command", apiKeyCmd, APIKeyEnv[name], "API key", name, getenv, cfg.RunCommand)
 	if err != nil {
 		return Resolved{}, err
 	}
@@ -213,10 +213,7 @@ func Resolve(cfg Config) (Resolved, error) {
 	case OpenAI:
 		res.Classifier, err = classifier.NewOpenAI(httpClient, baseURL, apiKey)
 	case Cloudflare:
-		if accountRef == "" {
-			accountRef = "env:" + CloudflareAccountEnv
-		}
-		accountID, aerr := resolveRef(accountRef, getenv, cfg.ReadSecret, name, "account ID")
+		accountID, aerr := credential(entryName, "account_id_command", accountCmd, CloudflareAccountEnv, "account ID", name, getenv, cfg.RunCommand)
 		if aerr != nil {
 			return Resolved{}, aerr
 		}
@@ -246,35 +243,29 @@ func Resolve(cfg Config) (Resolved, error) {
 	return res, nil
 }
 
-// resolveRef resolves a credential reference without ever including its value
-// in an error. Literal values are accepted only for account IDs.
-func resolveRef(ref string, getenv func(string) string, readSecret func(string) (string, error), providerName, what string) (string, error) {
-	switch {
-	case strings.HasPrefix(ref, "env:"):
-		envName := strings.TrimPrefix(ref, "env:")
+// credential runs command when set, else reads envName. Errors name the entry
+// and field or the variable, never the value or the command text (which may
+// embed a token).
+func credential(entry, field, command, envName, what, providerName string, getenv func(string) string, run func(string) (string, error)) (string, error) {
+	if command == "" {
 		v := strings.TrimSpace(getenv(envName))
 		if v == "" {
 			return "", fmt.Errorf("missing %s for provider %q (environment variable %s is not set)", what, providerName, envName)
 		}
 		return v, nil
-	case strings.HasPrefix(ref, "op://"):
-		if readSecret == nil {
-			return "", fmt.Errorf("cannot resolve 1Password reference for %s %s", providerName, what)
-		}
-		v, err := readSecret(ref)
-		if err != nil {
-			return "", fmt.Errorf("read %s for provider %q from %s: %w", what, providerName, ref, err)
-		}
-		v = strings.TrimSpace(v)
-		if v == "" {
-			return "", fmt.Errorf("1Password reference %s for provider %q %s is empty", ref, providerName, what)
-		}
-		return v, nil
-	case what == "account ID" && ref != "":
-		return ref, nil
-	default:
-		return "", fmt.Errorf("invalid %s reference for provider %q (want env:NAME or op://...)", what, providerName)
 	}
+	if run == nil {
+		return "", fmt.Errorf("model entry %q: %s: credential commands are not available", entry, field)
+	}
+	out, err := run(command)
+	if err != nil {
+		return "", fmt.Errorf("model entry %q: %s %w", entry, field, err)
+	}
+	v := strings.TrimSpace(out)
+	if v == "" {
+		return "", fmt.Errorf("model entry %q: %s printed nothing on standard output", entry, field)
+	}
+	return v, nil
 }
 
 // HasCredentials reports whether the provider's default environment

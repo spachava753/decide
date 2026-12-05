@@ -36,7 +36,7 @@ stdin / --file / --input / --media
    • Entry fields, or provider + DECIDE_MODEL/DECIDE_BASE_URL, or auto-detection by question kinds
    • Default model per provider and question kinds
    • CheckKinds against the capability matrix (capabilities.go) -> *CapabilityError (exit 2)
-   • Resolves credential references (env:NAME, op:// via App.ReadSecret) only after the check
+   • Runs credential commands (sh -c via App.RunCommand, memoized) or reads env vars, only after the check
    • Constructs gai classifier (NewOpenAI, NewCloudflare, NewTypeSafe, NewPerplexity, NewLiquid)
         │
         ▼
@@ -54,7 +54,7 @@ stdin / --file / --input / --media
 
 ## Model selection, capabilities, and credentials
 
-`internal/config` parses the TOML config file (strict: unknown keys and literal API keys are errors). `config.Locate` picks `--config`, `DECIDE_CONFIG`, or `$XDG_CONFIG_HOME/decide/config.toml` (else `$HOME/.config/...`); only an explicitly named file must exist.
+`internal/config` parses the TOML config file (strict: unknown keys and literal-key fields such as `api_key` are errors). `config.Locate` picks `--config`, `DECIDE_CONFIG`, or `$XDG_CONFIG_HOME/decide/config.toml` (else `$HOME/.config/...`); only an explicitly named file must exist.
 
 `App.selectModel` applies the precedence `--use` > `-p` > `DECIDE_USE` > `DECIDE_PROVIDER` > config `[defaults]` (by question kind) / `default` > environment auto-detection, and hands `provider.Resolve` either a `provider.Entry` or the legacy provider fields. `-p` and `DECIDE_PROVIDER` never read the config, so existing environment-only setups behave as before.
 
@@ -63,9 +63,9 @@ stdin / --file / --input / --media
 - **Protocol kinds**: what each gai client can express (OpenAI; System One for TypeSafe and OpenRouter `/api/v1`; Decisions for Perplexity and OpenRouter `/api/alpha`; Cloudflare; Liquid). A kind outside these is `SupportProtocol`.
 - **Known models**: per provider route and model name, kinds marked yes or no. A route-level row (`*`) covers OpenRouter Decisions rejecting spans. Unlisted models are `SupportUnknown` and are sent; the provider decides.
 
-`provider.Resolve` runs `CheckKinds` before it resolves any credential, so a request that can't work never prompts 1Password or touches the network. Auto-detection walks `provider.Names` and picks the first provider with credentials whose default model has `SupportYes` for every kind. To add a model or provider, update `KnownModels`/`protocolKinds`, `DefaultModel`, `APIKeyEnv`, the `Resolve` switch, the provider docs, and `internal/skills/data/core/references/providers.md`.
+`provider.Resolve` runs `CheckKinds` before it resolves any credential, so a request that can't work never runs a credential command or touches the network. Auto-detection walks `provider.Names` and picks the first provider with credentials whose default model has `SupportYes` for every kind. To add a model or provider, update `KnownModels`/`protocolKinds`, `DefaultModel`, `APIKeyEnv`, the `Resolve` switch, the provider docs, and `internal/skills/data/core/references/providers.md`.
 
-Credential references are `env:NAME` (via injectable `App.Getenv`) or `op://...` (via injectable `App.ReadSecret`, which runs `<op_command> read --no-newline <ref>`). Values are never printed; errors name the variable or reference only.
+Credentials come from an entry's `api_key_command`/`account_id_command`, or, without one, the provider's usual environment variable (via injectable `App.Getenv`). Commands run through injectable `App.RunCommand` (default `runCredentialCommand`: `sh -c`, stdin `/dev/null`, `command_timeout` with the process group killed on timeout, errors with exit status and bounded stderr but never stdout). `App.commandRunner` memoizes each command for the invocation, so batch and concurrent modes run it once. `provider.credential` trims stdout, rejects empty output, and prefixes errors with the entry and field, never the command text (which may embed a token).
 
 OpenRouter uses `gai`'s existing constructors: `perplexity/` and `liquid/` models (or `api = "decisions"`) use `classifier.NewPerplexity` against `https://openrouter.ai/api/alpha`; others use `classifier.NewTypeSafe` against `https://openrouter.ai/api/v1`.
 
@@ -89,7 +89,7 @@ Threshold comparisons in `yes` and `ask` parse both `--threshold` and `Predicate
 
 Root flag parsing (`app.go`) runs with `pflag.SetInterspersed(false)` so common flags placed before the subcommand are captured into `CommonOpts`. Each subcommand then creates an interspersed `FlagSet` seeded from those values and appends any repeatable flags (`-H`, `--media`), so common flags work in any position.
 
-`App` injects `Stdin`, `Stdout`, `Stderr`, `Getenv`, `IsTTY`, `ReadFile`, `ReadSecret`, and `Resolve`. Unit tests swap `Resolve` to return a `classifier.Func` fake, exercising the full CLI pipeline offline with `go test -race ./...`. Tests that cover selection and capability checks call the real `provider.Resolve` (which builds clients without network calls) and then swap in the fake classifier; `ReadSecret` is faked so no test runs `op`.
+`App` injects `Stdin`, `Stdout`, `Stderr`, `Getenv`, `IsTTY`, `ReadFile`, `RunCommand`, and `Resolve`. Unit tests swap `Resolve` to return a `classifier.Func` fake, exercising the full CLI pipeline offline with `go test -race ./...`. Tests that cover selection and capability checks call the real `provider.Resolve` (which builds clients without network calls) and then swap in the fake classifier; `RunCommand` is faked, except in `command_test.go`, which runs real `sh -c` commands (no secrets, no network) to test the runner.
 
 ## Ordered batch execution
 

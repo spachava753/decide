@@ -1,8 +1,8 @@
 // Package config loads decide's TOML config file of named model entries.
 //
-// The file never holds secrets: API keys and Cloudflare account IDs are
-// references to environment variables ("env:NAME") or 1Password items
-// ("op://vault/item/field") resolved at call time.
+// The file never holds secrets. An entry names a shell command whose standard
+// output is the secret (api_key_command, account_id_command); decide runs it
+// only for the entry it uses, at call time.
 package config
 
 import (
@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -35,20 +36,36 @@ type File struct {
 	// box, boxes, spans, extraction, estimate, forecast) to the entry used for
 	// it when --use is omitted. It takes precedence over Default.
 	Defaults map[string]string `toml:"defaults"`
-	// OpCommand is the 1Password CLI used to read op:// references (default "op").
-	OpCommand string `toml:"op_command"`
+	// CommandTimeout limits each credential command, as a Go duration such
+	// as "30s". Empty means DefaultCommandTimeout.
+	CommandTimeout string `toml:"command_timeout"`
 	// Models holds the named model entries.
 	Models map[string]Model `toml:"models"`
 }
 
 // Model is one named model entry.
 type Model struct {
-	Provider  string `toml:"provider"`
-	Model     string `toml:"model"`
-	BaseURL   string `toml:"base_url"`
-	APIKey    string `toml:"api_key"`
-	AccountID string `toml:"account_id"`
-	API       string `toml:"api"`
+	Provider string `toml:"provider"`
+	Model    string `toml:"model"`
+	BaseURL  string `toml:"base_url"`
+	// APIKeyCommand and AccountIDCommand are shell commands (run with
+	// sh -c) whose trimmed standard output is the API key or Cloudflare
+	// account ID. Empty means the provider's usual environment variable.
+	APIKeyCommand    string `toml:"api_key_command"`
+	AccountIDCommand string `toml:"account_id_command"`
+	API              string `toml:"api"`
+}
+
+// DefaultCommandTimeout limits credential commands when command_timeout is unset.
+const DefaultCommandTimeout = 30 * time.Second
+
+// Timeout returns the credential command timeout.
+func (f *File) Timeout() time.Duration {
+	if f == nil || f.CommandTimeout == "" {
+		return DefaultCommandTimeout
+	}
+	d, _ := time.ParseDuration(f.CommandTimeout) // validated by Parse
+	return d
 }
 
 // DefaultPath returns the standard config location:
@@ -107,7 +124,9 @@ func Load(path string, explicit bool, readFile func(string) ([]byte, error)) (*F
 
 var (
 	entryNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	envNameRE   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	// literalSecretKeys are keys that look like a literal secret or the old
+	// reference fields; they get a pointed error instead of "unknown key".
+	literalSecretKeys = []string{"api_key", "account_id", "token", "api_token"}
 )
 
 // Parse decodes and validates config TOML. Unknown keys are errors.
@@ -121,6 +140,14 @@ func Parse(raw []byte) (*File, error) {
 		keys := make([]string, len(undecoded))
 		for i, k := range undecoded {
 			keys[i] = k.String()
+			// Never echo the value: it may be a pasted secret.
+			if len(k) == 3 && k[0] == "models" && slices.Contains(literalSecretKeys, k[2]) {
+				field := "api_key_command"
+				if k[2] == "account_id" {
+					field = "account_id_command"
+				}
+				return nil, fmt.Errorf("%s: secrets can't be stored in the config file; use %s with a command that prints it, e.g. %s = \"printenv MY_VAR\"", keys[i], field, field)
+			}
 		}
 		return nil, fmt.Errorf("unknown keys: %s", strings.Join(keys, ", "))
 	}
@@ -140,15 +167,15 @@ func (f *File) validate() error {
 		if !slices.Contains(provider.Names, m.Provider) {
 			return fmt.Errorf("%s: provider %q is not one of %s", where, m.Provider, strings.Join(provider.Names, ", "))
 		}
-		if err := checkRef(m.APIKey, false); err != nil {
-			return fmt.Errorf("%s.api_key: %w", where, err)
+		if m.APIKeyCommand != "" && strings.TrimSpace(m.APIKeyCommand) == "" {
+			return fmt.Errorf("%s.api_key_command must not be blank", where)
 		}
-		if m.AccountID != "" {
+		if m.AccountIDCommand != "" {
 			if m.Provider != provider.Cloudflare {
-				return fmt.Errorf("%s.account_id: only cloudflare entries take an account ID", where)
+				return fmt.Errorf("%s.account_id_command: only cloudflare entries take an account ID", where)
 			}
-			if err := checkRef(m.AccountID, true); err != nil {
-				return fmt.Errorf("%s.account_id: %w", where, err)
+			if strings.TrimSpace(m.AccountIDCommand) == "" {
+				return fmt.Errorf("%s.account_id_command must not be blank", where)
 			}
 		}
 		if m.API != "" {
@@ -177,34 +204,13 @@ func (f *File) validate() error {
 			return fmt.Errorf("defaults.%s: no entry named %q (entries: %s)", kind, name, f.namesOrNone())
 		}
 	}
-	if f.OpCommand != "" && strings.TrimSpace(f.OpCommand) == "" {
-		return fmt.Errorf("op_command must not be blank")
+	if f.CommandTimeout != "" {
+		d, err := time.ParseDuration(f.CommandTimeout)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("command_timeout: want a positive duration such as \"30s\"")
+		}
 	}
 	return nil
-}
-
-// checkRef validates a credential reference. It never echoes the value,
-// which could be a pasted secret.
-func checkRef(ref string, allowLiteral bool) error {
-	switch {
-	case ref == "":
-		return nil
-	case strings.HasPrefix(ref, "env:"):
-		if !envNameRE.MatchString(strings.TrimPrefix(ref, "env:")) {
-			return fmt.Errorf("env: reference must name an environment variable")
-		}
-		return nil
-	case strings.HasPrefix(ref, "op://"):
-		parts := strings.Split(strings.TrimPrefix(ref, "op://"), "/")
-		if len(parts) < 3 || slices.Contains(parts, "") {
-			return fmt.Errorf("op:// reference must look like op://vault/item/field")
-		}
-		return nil
-	case allowLiteral:
-		return nil
-	default:
-		return fmt.Errorf("must be a reference (env:NAME or op://vault/item/field); literal secrets are not allowed in the config file")
-	}
 }
 
 // Names returns entry names in sorted order.
@@ -231,13 +237,13 @@ func (f *File) Entry(name string) (*provider.Entry, error) {
 		return nil, fmt.Errorf("no model entry named %q in %s (entries: %s)", name, f.Path, f.namesOrNone())
 	}
 	return &provider.Entry{
-		Name:      name,
-		Provider:  m.Provider,
-		Model:     m.Model,
-		BaseURL:   m.BaseURL,
-		APIKey:    m.APIKey,
-		AccountID: m.AccountID,
-		API:       m.API,
+		Name:             name,
+		Provider:         m.Provider,
+		Model:            m.Model,
+		BaseURL:          m.BaseURL,
+		APIKeyCommand:    m.APIKeyCommand,
+		AccountIDCommand: m.AccountIDCommand,
+		API:              m.API,
 	}, nil
 }
 

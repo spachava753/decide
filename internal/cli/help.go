@@ -61,20 +61,20 @@ Commands:
 
 Config File:
   Named model entries live in $XDG_CONFIG_HOME/decide/config.toml (or
-  ~/.config/decide/config.toml). API keys are references, never values:
+  ~/.config/decide/config.toml). The file never holds keys: an entry names a
+  command (run with sh -c) whose stdout is the key:
 
     default = "jev"
     [models.jev]
     provider = "openrouter"
     model = "typesafe/jev-1.13"
-    api_key = "op://Private/OpenRouter/credential"   # or "env:OPENROUTER_API_KEY"
+    api_key_command = "printenv OPENROUTER_API_KEY"   # or op read ..., pass show ..., curl ...
 
   Run 'decide skills get core --ref config' for the full format.
 
 Environment Variables:
   DECIDE_USE              Default model entry when --use is omitted
   DECIDE_CONFIG           Config file path
-  DECIDE_OP_COMMAND       1Password CLI for op:// references (default: op)
   DECIDE_PROVIDER         Default provider when no entry is selected
   DECIDE_MODEL            Default model when no entry is selected
   DECIDE_BASE_URL         Default custom base URL when no entry is selected

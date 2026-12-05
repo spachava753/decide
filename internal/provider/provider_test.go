@@ -145,49 +145,50 @@ func TestResolveAutoDetectAndDefaults(t *testing.T) {
 }
 
 func TestResolveEntries(t *testing.T) {
-	t.Run("entry credentials from env and op references; flags override model", func(t *testing.T) {
-		var refs []string
+	t.Run("entry credential commands; flags override model", func(t *testing.T) {
+		var ran []string
 		res, err := Resolve(Config{
 			Entry: &Entry{
 				Name: "clef", Provider: Cloudflare, Model: "@cf/cloudflare/clef",
-				APIKey: "op://Vault/Cloudflare/token", AccountID: "env:MY_CF_ACCOUNT",
+				APIKeyCommand: "fetch-token", AccountIDCommand: "fetch-account",
 			},
 			Model:     "@cf/cloudflare/clef-flash",
 			Questions: qs(classifier.KindPredicate),
-			Getenv:    envMap(map[string]string{"MY_CF_ACCOUNT": "acc", "DECIDE_MODEL": "ignored"}),
-			ReadSecret: func(ref string) (string, error) {
-				refs = append(refs, ref)
-				return "tok\n", nil
+			Getenv:    envMap(map[string]string{"DECIDE_MODEL": "ignored"}),
+			RunCommand: func(command string) (string, error) {
+				ran = append(ran, command)
+				return "  value\n", nil
 			},
 		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if res.Entry != "clef" || res.Model != "@cf/cloudflare/clef-flash" || len(refs) != 1 || refs[0] != "op://Vault/Cloudflare/token" {
-			t.Fatalf("got %+v refs %v", res, refs)
+		if res.Entry != "clef" || res.Model != "@cf/cloudflare/clef-flash" || strings.Join(ran, ",") != "fetch-token,fetch-account" {
+			t.Fatalf("got %+v ran %v", res, ran)
 		}
 	})
 
-	t.Run("entry without api_key uses the provider's env var", func(t *testing.T) {
-		_, err := Resolve(Config{Entry: &Entry{Name: "l", Provider: Liquid}, Questions: qs(classifier.KindPredicate), Getenv: envMap(nil)})
+	t.Run("entry without a command uses the provider's env var", func(t *testing.T) {
+		_, err := Resolve(Config{Entry: &Entry{Name: "l", Provider: Liquid}, Questions: qs(classifier.KindPredicate), Getenv: envMap(nil),
+			RunCommand: func(string) (string, error) { t.Fatal("no command configured"); return "", nil }})
 		if err == nil || !strings.Contains(err.Error(), "LIQUID_API_KEY") {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
 
-	t.Run("capability check runs before secrets are read", func(t *testing.T) {
+	t.Run("capability check runs before any command", func(t *testing.T) {
 		called := false
 		_, err := Resolve(Config{
-			Entry:     &Entry{Name: "jev", Provider: OpenRouter, Model: "typesafe/jev-1.13", APIKey: "op://V/OpenRouter/key"},
+			Entry:     &Entry{Name: "jev", Provider: OpenRouter, Model: "typesafe/jev-1.13", APIKeyCommand: "fetch"},
 			Questions: qs(classifier.KindSpans),
-			ReadSecret: func(string) (string, error) {
+			RunCommand: func(string) (string, error) {
 				called = true
 				return "k", nil
 			},
 		})
 		var capErr *CapabilityError
 		if !errors.As(err, &capErr) || called {
-			t.Fatalf("got err %v, secret read %v", err, called)
+			t.Fatalf("got err %v, command ran %v", err, called)
 		}
 		msg := err.Error()
 		for _, want := range []string{`model entry "jev"`, "can't do spans questions", "liquid d1.2", "perplexity pplx-decider-v1.3"} {
@@ -197,13 +198,24 @@ func TestResolveEntries(t *testing.T) {
 		}
 	})
 
-	t.Run("secret errors name the reference, not the value", func(t *testing.T) {
+	t.Run("command errors name the entry and field, not the command", func(t *testing.T) {
 		_, err := Resolve(Config{
-			Entry:      &Entry{Name: "o", Provider: OpenAI, APIKey: "op://V/OpenAI/key"},
+			Entry:      &Entry{Name: "o", Provider: OpenAI, APIKeyCommand: "curl https://x/?token=hunter2"},
 			Questions:  qs(classifier.KindPredicate),
-			ReadSecret: func(string) (string, error) { return "", errors.New("not signed in") },
+			RunCommand: func(string) (string, error) { return "", errors.New("exited with status 1: not signed in") },
 		})
-		if err == nil || !strings.Contains(err.Error(), "op://V/OpenAI/key") || !strings.Contains(err.Error(), "not signed in") {
+		if err == nil || err.Error() != `model entry "o": api_key_command exited with status 1: not signed in` {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("empty output is an error", func(t *testing.T) {
+		_, err := Resolve(Config{
+			Entry:      &Entry{Name: "cf", Provider: Cloudflare, APIKeyCommand: "a", AccountIDCommand: "b"},
+			Questions:  qs(classifier.KindPredicate),
+			RunCommand: func(c string) (string, error) { return map[string]string{"a": "tok", "b": " \n"}[c], nil },
+		})
+		if err == nil || err.Error() != `model entry "cf": account_id_command printed nothing on standard output` {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
