@@ -87,7 +87,7 @@ func (a *App) runExtract(ctx context.Context, opts CommonOpts, args []string) (i
 	if err != nil {
 		return ExitUsage, err
 	}
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}
@@ -118,16 +118,10 @@ func (a *App) runExtract(ctx context.Context, opts CommonOpts, args []string) (i
 	}
 
 	if opts.JSON {
-		out := ExtractOutputJSON{
-			Value:           ptrAny(ans.Extraction.Value),
-			Guess:           ans.Extraction.Guess,
-			NullProbability: ans.Extraction.NullProbability,
-			Span:            ans.Extraction.Span,
-			Spans:           ans.Extraction.Spans,
-			Confidence:      ans.Confidence,
-			Model:           resp.Model,
-			Usage:           extractUsage(resp.UsageMetadata),
-		}
+		out := newExtractOutput(ans.Extraction)
+		out.Confidence = ans.Confidence
+		out.Model = resp.Model
+		out.Usage = extractUsage(resp.UsageMetadata)
 		if err := writeJSONLine(a.Stdout, out); err != nil {
 			return ExitError, runtimeErrorf("write output: %v", err)
 		}
@@ -138,7 +132,7 @@ func (a *App) runExtract(ctx context.Context, opts CommonOpts, args []string) (i
 }
 
 func (a *App) runExtractBatch(ctx context.Context, opts CommonOpts, questions []classifier.Question) (int, error) {
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}
@@ -192,17 +186,11 @@ func (a *App) runExtractBatch(ctx context.Context, opts CommonOpts, questions []
 			return runtimeErrorf("line %d: provider returned non-extraction answer", lineNum)
 		}
 		if opts.JSON {
-			out := ExtractOutputJSON{
-				Index:           &idx,
-				Value:           ptrAny(ans.Extraction.Value),
-				Guess:           ans.Extraction.Guess,
-				NullProbability: ans.Extraction.NullProbability,
-				Span:            ans.Extraction.Span,
-				Spans:           ans.Extraction.Spans,
-				Confidence:      ans.Confidence,
-				Model:           o.resp.Model,
-				Usage:           extractUsage(o.resp.UsageMetadata),
-			}
+			out := newExtractOutput(ans.Extraction)
+			out.Index = &idx
+			out.Confidence = ans.Confidence
+			out.Model = o.resp.Model
+			out.Usage = extractUsage(o.resp.UsageMetadata)
 			if opts.IncludeInput {
 				out.Input = o.item.Record
 			}

@@ -3,7 +3,8 @@ module github.com/spachava753/decide
 go 1.27.3
 
 require (
-	github.com/spachava753/gai v0.42.1-0.20261108043120-d55b43fddfec
+	github.com/BurntSushi/toml v1.6.0
+	github.com/spachava753/gai v0.42.1-0.20261205015941-5da10ddb4038
 	github.com/spf13/pflag v1.1.0
 )
 

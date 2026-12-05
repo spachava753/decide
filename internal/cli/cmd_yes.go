@@ -96,7 +96,7 @@ func (a *App) runYes(ctx context.Context, opts CommonOpts, args []string) (int, 
 	if err != nil {
 		return ExitUsage, err
 	}
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}
@@ -174,7 +174,7 @@ func (a *App) runYesBatch(
 	showProb bool,
 	filter bool,
 ) (int, error) {
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}

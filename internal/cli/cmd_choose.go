@@ -14,6 +14,7 @@ func (a *App) runChoose(ctx context.Context, opts CommonOpts, args []string) (in
 	var (
 		optionFlags []string
 		optionsCSV  string
+		multi       bool
 		showHelp    bool
 	)
 
@@ -22,6 +23,7 @@ func (a *App) runChoose(ctx context.Context, opts CommonOpts, args []string) (in
 	extraHeaders, extraMedia := bindCommonFlags(fs, &opts)
 	fs.StringArrayVarP(&optionFlags, "option", "o", nil, "Option 'value' or 'value=description' (repeatable)")
 	fs.StringVar(&optionsCSV, "options", "", "Comma-separated option values (shorthand for -o)")
+	fs.BoolVar(&multi, "multi", false, "Select every option that applies (multi-choice question)")
 	fs.BoolVarP(&showHelp, "help", "h", false, "Show help")
 
 	if err := fs.Parse(args); err != nil {
@@ -43,6 +45,12 @@ func (a *App) runChoose(ctx context.Context, opts CommonOpts, args []string) (in
 		Name:   "choice",
 		Choice: &classifier.Choice{Options: options},
 	}
+	if multi {
+		q = classifier.Question{
+			Name:        "choices",
+			MultiChoice: &classifier.MultiChoice{Options: options},
+		}
+	}
 	if instruction != "" {
 		q.Instructions = instruction
 	}
@@ -56,7 +64,7 @@ func (a *App) runChoose(ctx context.Context, opts CommonOpts, args []string) (in
 	if err != nil {
 		return ExitUsage, err
 	}
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}
@@ -82,6 +90,22 @@ func (a *App) runChoose(ctx context.Context, opts CommonOpts, args []string) (in
 		}
 		return ExitRefused, nil
 	}
+	if multi {
+		if ans.MultiChoice == nil {
+			return ExitError, runtimeErrorf("provider returned non-multi-choice answer")
+		}
+		if opts.JSON {
+			out := multiChooseOutput(ans, resp)
+			if err := writeJSONLine(a.Stdout, out); err != nil {
+				return ExitError, runtimeErrorf("write output: %v", err)
+			}
+		} else {
+			for _, v := range ans.MultiChoice.Values {
+				fmt.Fprintln(a.Stdout, formatClassifierValue(v))
+			}
+		}
+		return ExitOK, nil
+	}
 	if ans.Choice == nil {
 		return ExitError, runtimeErrorf("provider returned non-choice answer")
 	}
@@ -105,7 +129,7 @@ func (a *App) runChoose(ctx context.Context, opts CommonOpts, args []string) (in
 }
 
 func (a *App) runChooseBatch(ctx context.Context, opts CommonOpts, questions []classifier.Question) (int, error) {
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}
@@ -155,8 +179,24 @@ func (a *App) runChooseBatch(ctx context.Context, opts CommonOpts, questions []c
 			fmt.Fprintln(a.Stdout, "REFUSED")
 			return nil
 		}
-		if ans.Choice == nil {
-			return runtimeErrorf("line %d: provider returned non-choice answer", lineNum)
+		if ans.MultiChoice != nil && questions[0].MultiChoice != nil {
+			if opts.JSON {
+				out := multiChooseOutput(ans, o.resp)
+				out.Index = &idx
+				if opts.IncludeInput {
+					out.Input = o.item.Record
+				}
+				return writeJSONLine(a.Stdout, out)
+			}
+			parts := make([]string, len(ans.MultiChoice.Values))
+			for i, v := range ans.MultiChoice.Values {
+				parts[i] = escapeField(formatClassifierValue(v))
+			}
+			fmt.Fprintln(a.Stdout, strings.Join(parts, "\t"))
+			return nil
+		}
+		if ans.Choice == nil || questions[0].Choice == nil {
+			return runtimeErrorf("line %d: provider returned %s answer for a %s question", lineNum, answerKind(ans), questions[0].Kind())
 		}
 		if opts.JSON {
 			val := ans.Choice.Value
@@ -221,4 +261,45 @@ func parseChoiceOptions(optionFlags []string, optionsCSV string) ([]classifier.C
 		seen[v] = true
 	}
 	return options, nil
+}
+
+func multiChooseOutput(ans classifier.Answer, resp classifier.Response) ChooseOutputJSON {
+	vals := ans.MultiChoice.Values
+	if vals == nil {
+		vals = []classifier.Value{}
+	}
+	return ChooseOutputJSON{
+		Answers:       &vals,
+		Probabilities: ans.MultiChoice.Probabilities,
+		Confidence:    ans.Confidence,
+		Model:         resp.Model,
+		Usage:         extractUsage(resp.UsageMetadata),
+	}
+}
+
+// answerKind names the variant set on ans, for error messages.
+func answerKind(ans classifier.Answer) string {
+	switch {
+	case ans.Predicate != nil:
+		return "predicate"
+	case ans.Choice != nil:
+		return "choice"
+	case ans.MultiChoice != nil:
+		return "multi_choice"
+	case ans.Score != nil:
+		return "score"
+	case ans.Box != nil:
+		return "box"
+	case ans.Boxes != nil:
+		return "boxes"
+	case ans.Spans != nil:
+		return "spans"
+	case ans.Extraction != nil:
+		return "extraction"
+	case ans.Estimate != nil:
+		return "estimate"
+	case ans.Forecast != nil:
+		return "forecast"
+	}
+	return "empty"
 }

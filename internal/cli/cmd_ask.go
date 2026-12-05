@@ -21,6 +21,8 @@ const (
 	askSpecYes
 	askSpecChoose
 	askSpecScore
+	askSpecMulti
+	askSpecSpans
 )
 
 type askSpec struct {
@@ -59,6 +61,8 @@ func (a *App) runAsk(ctx context.Context, opts CommonOpts, args []string) (int, 
 	fs.Var(&orderedAskFlag{kind: askSpecYes, typeName: "name:instructions", dest: &specs}, "yes", "Predicate question 'name:instructions' (repeatable)")
 	fs.Var(&orderedAskFlag{kind: askSpecChoose, typeName: "name:opts:instructions", dest: &specs}, "choose", "Choice question 'name:opt1,opt2,...:instructions' (repeatable)")
 	fs.Var(&orderedAskFlag{kind: askSpecScore, typeName: "name:levels:instructions", dest: &specs}, "score", "Score question 'name:lvl1,lvl2,...:instructions' (repeatable)")
+	fs.Var(&orderedAskFlag{kind: askSpecMulti, typeName: "name:opts:instructions", dest: &specs}, "multi", "Multi-choice question 'name:opt1,opt2,...:instructions' (repeatable)")
+	fs.Var(&orderedAskFlag{kind: askSpecSpans, typeName: "name:instructions", dest: &specs}, "spans", "Spans question 'name:instructions' (repeatable)")
 	fs.StringVarP(&thresholdStr, "threshold", "t", "0.5", "Probability threshold in [0, 1] for predicate answers")
 	fs.BoolVar(&showProb, "prob", false, "In plain output, print raw probability for predicate answers")
 	fs.BoolVarP(&showHelp, "help", "h", false, "Show help")
@@ -73,7 +77,7 @@ func (a *App) runAsk(ctx context.Context, opts CommonOpts, args []string) (int, 
 	finalizeCommonFlags(fs, &opts, extraHeaders, extraMedia)
 
 	if len(fs.Args()) > 0 {
-		return ExitUsage, usageErrorf("ask does not accept positional arguments (got %q); use --questions, --questions-json, --yes, --choose, or --score", strings.Join(fs.Args(), " "))
+		return ExitUsage, usageErrorf("ask does not accept positional arguments (got %q); use --questions, --questions-json, --yes, --choose, --score, --multi, or --spans", strings.Join(fs.Args(), " "))
 	}
 
 	threshold, _, err := parseExactProbability(thresholdStr)
@@ -118,11 +122,26 @@ func (a *App) runAsk(ctx context.Context, opts CommonOpts, args []string) (int, 
 				return ExitUsage, err
 			}
 			questions = append(questions, q)
+		case askSpecMulti:
+			q, err := parseInlineChoose(spec.raw)
+			if err != nil {
+				return ExitUsage, usageErrorf("%s", strings.Replace(err.Error(), "--choose", "--multi", 1))
+			}
+			q.MultiChoice = &classifier.MultiChoice{Options: q.Choice.Options}
+			q.Choice = nil
+			questions = append(questions, q)
+		case askSpecSpans:
+			name, instr, ok := strings.Cut(spec.raw, ":")
+			name, instr = strings.TrimSpace(name), strings.TrimSpace(instr)
+			if !ok || name == "" || instr == "" {
+				return ExitUsage, usageErrorf("invalid --spans %q: expected 'name:instructions'", spec.raw)
+			}
+			questions = append(questions, classifier.Question{Name: name, Instructions: instr, Spans: &classifier.Spans{}})
 		}
 	}
 
 	if len(questions) == 0 {
-		return ExitUsage, usageErrorf("ask requires at least one question via --questions, --questions-json, --yes, --choose, or --score\nRun 'decide ask --help' for usage.")
+		return ExitUsage, usageErrorf("ask requires at least one question via --questions, --questions-json, --yes, --choose, --score, --multi, or --spans\nRun 'decide ask --help' for usage.")
 	}
 
 	seen := make(map[string]bool, len(questions))
@@ -144,7 +163,7 @@ func (a *App) runAsk(ctx context.Context, opts CommonOpts, args []string) (int, 
 	if err != nil {
 		return ExitUsage, err
 	}
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}
@@ -189,7 +208,7 @@ func (a *App) runAskBatch(
 	threshold *big.Rat,
 	showProb bool,
 ) (int, error) {
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}

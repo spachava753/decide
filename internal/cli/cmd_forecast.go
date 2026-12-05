@@ -85,7 +85,7 @@ func (a *App) runForecast(ctx context.Context, opts CommonOpts, args []string) (
 	if err != nil {
 		return ExitUsage, err
 	}
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}
@@ -136,7 +136,7 @@ func (a *App) runForecast(ctx context.Context, opts CommonOpts, args []string) (
 }
 
 func (a *App) runForecastBatch(ctx context.Context, opts CommonOpts, questions []classifier.Question) (int, error) {
-	ec, err := a.resolveClient(opts, questions)
+	ec, err := a.resolveClient(ctx, opts, questions)
 	if err != nil {
 		return ExitUsage, err
 	}

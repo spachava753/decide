@@ -26,6 +26,8 @@ const (
 
 // CommonOpts holds flags shared across every decision subcommand.
 type CommonOpts struct {
+	Use             string
+	Config          string
 	Provider        string
 	Model           string
 	BaseURL         string
@@ -50,7 +52,9 @@ type CommonOpts struct {
 func bindCommonFlags(fs *pflag.FlagSet, opts *CommonOpts) (extraHeaders, extraMedia *[]string) {
 	eh := []string{}
 	em := []string{}
-	fs.StringVarP(&opts.Provider, "provider", "p", opts.Provider, "Provider: openai, cloudflare, typesafe, perplexity, openrouter (env: DECIDE_PROVIDER)")
+	fs.StringVarP(&opts.Use, "use", "u", opts.Use, "Model entry from the config file (env: DECIDE_USE)")
+	fs.StringVar(&opts.Config, "config", opts.Config, "Config file path (env: DECIDE_CONFIG)")
+	fs.StringVarP(&opts.Provider, "provider", "p", opts.Provider, "Provider: openai, cloudflare, typesafe, perplexity, openrouter, liquid (env: DECIDE_PROVIDER)")
 	fs.StringVarP(&opts.Model, "model", "m", opts.Model, "Model name (env: DECIDE_MODEL)")
 	fs.StringVar(&opts.BaseURL, "base-url", opts.BaseURL, "Override provider API base URL (env: DECIDE_BASE_URL)")
 	fs.StringVar(&opts.Timeout, "timeout", opts.Timeout, "Per-request timeout, e.g. 30s (env: DECIDE_TIMEOUT, default: 30s)")
