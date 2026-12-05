@@ -17,8 +17,8 @@ Override version explicitly when needed: `make build VERSION=v0.1.0`.
 ## Layout
 
 - `main.go` — OS signal handling and process exit entry point
-- `internal/config/` — TOML config file of named model entries and credential references
-- `internal/provider/` — capability matrix (`capabilities.go`), model selection and defaults, credential reference resolution, and `gai/x/classifier` constructors
+- `internal/config/` — TOML config file of named model entries and credential commands
+- `internal/provider/` — capability matrix (`capabilities.go`), model selection and defaults, credential commands and env fallbacks, and `gai/x/classifier` constructors
 - `internal/cli/` — flag parsing, model-entry selection (`select.go`), input/stream readers, ordered batch worker pool, subcommands (`yes`, `choose`, `score`, `extract`, `estimate`, `forecast`, `box`, `spans`, `ask`, `models`, `skills`), formatters, and offline tests
 - `internal/skills/` — embedded agent skill guides (`//go:embed all:data`) served by `decide skills`
 - `skills/decide/SKILL.md` — minimal discovery stub for `npx skills add`

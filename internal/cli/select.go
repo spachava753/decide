@@ -134,6 +134,9 @@ func runCredentialCommand(ctx context.Context, command string, timeout time.Dura
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
+		if exitErr.ExitCode() < 0 { // killed by a signal
+			return "", fmt.Errorf("failed (%v)%s", exitErr, msg)
+		}
 		return "", fmt.Errorf("exited with status %d%s", exitErr.ExitCode(), msg)
 	}
 	return "", fmt.Errorf("could not run sh: %v%s", err, msg)

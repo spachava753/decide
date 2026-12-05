@@ -8,7 +8,7 @@
 .
 ├── main.go                    # Signal handling (SIGINT/SIGTERM), wires cli.DefaultApp(), os.Exit
 ├── internal/
-│   ├── config/                # TOML config file: named model entries, credential references
+│   ├── config/                # TOML config file: named model entries, credential commands
 │   ├── provider/              # Capability matrix, model selection, credential resolution, gai constructors
 │   ├── cli/                   # Flag parsing, input/stream readers, batch runner, subcommands, formatters
 │   └── skills/                # Embedded agent skill guides (`//go:embed all:data`)

@@ -26,6 +26,13 @@ func TestRunCredentialCommand(t *testing.T) {
 		}
 	})
 
+	t.Run("killed by a signal", func(t *testing.T) {
+		_, err := runCredentialCommand(ctx, `kill -TERM $$`, 5*time.Second)
+		if err == nil || err.Error() != "failed (signal: terminated)" {
+			t.Fatalf("err=%v", err)
+		}
+	})
+
 	t.Run("timeout kills the process group", func(t *testing.T) {
 		start := time.Now()
 		_, err := runCredentialCommand(ctx, `sleep 30; echo late`, 200*time.Millisecond)

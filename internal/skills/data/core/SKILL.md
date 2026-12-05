@@ -106,7 +106,7 @@ Override the model with `-m` and the per-request timeout with `--timeout` / `DEC
 | --- | --- | --- |
 | Commands & JSON schemas | `decide skills get core --ref commands` | Every subcommand flag, `ask` JSON spec format, output schemas, exit codes |
 | Providers & limits | `decide skills get core --ref providers` | Capability matrix, env vars, default models, auto-detection, provider quirks |
-| Config file | `decide skills get core --ref config` | Config location and format, credential references, `--use` precedence, capability errors |
+| Config file | `decide skills get core --ref config` | Config location and format, credential commands, `--use` precedence, capability errors |
 | Pipeline recipes | `decide skills get core --ref pipelines` | `jq`, `xargs`, `--ndjson --field`, `--filter`, `--continue-on-error` patterns |
 
 Use `decide skills get core --full` to load this guide and all references together.

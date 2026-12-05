@@ -39,7 +39,7 @@ const (
 )
 
 // APIKeyEnv is the environment variable each provider reads its key from when
-// no credential reference is configured.
+// no credential command is configured.
 var APIKeyEnv = map[string]string{
 	OpenAI:     "OPENAI_API_KEY",
 	Cloudflare: "CLOUDFLARE_API_TOKEN",
