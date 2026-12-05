@@ -81,7 +81,7 @@ JSON output: `{"value":..., "null_probability":..., "steps":[{...}], "confidence
 ### `decide box --media <image> [flags] <instructions>`
 Flags: `-a/--all` (every instance; Liquid), `--max <n>` (with `--all`), `--count` (with `--all`: print only the count, `N+` when the model filled every slot).
 
-Plain output: `top bottom left right` (normalized `[0,1]`), one line per box with `--all`. Exits `1` when nothing is found.
+Plain output: `top bottom left right` (normalized `[0,1]`), one line per box with `--all`. Exits `1` when nothing is found. TypeSafe has no "not found" answer: it always returns a box, so check `confidence` in `--json` output.
 
 JSON output: `{"box":{"region":{"top":0.25,"bottom":0.82,"left":0.44,"right":0.84},"found":0.97},"confidence":0.9,"model":"jev-1.14.0"}`. When the object isn't found, `region` is absent and `found` keeps the provider's probability. With `--all`: `{"boxes":[{"region":{...},"confidence":0.88}],"count":2,"at_least":false,"presence":[0.99,0.97,0.03],"model":"d1.2"}`.
 

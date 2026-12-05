@@ -309,6 +309,8 @@ Usage:
 
 Prints normalized coordinates 'top bottom left right' (each in [0, 1]).
 Exits 1 when the object is not found (or, with --all, when none are found).
+TypeSafe always returns a box, even for an absent object; check its
+confidence with --json.
 
 With --all, asks for every instance (a boxes question, Liquid only) and prints
 one box per line; --count prints only how many, with a trailing '+' when the
